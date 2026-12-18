@@ -7,8 +7,7 @@
 use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
-use zbus::zvariant::{ObjectPath, OwnedValue};
-use zbus::Connection;
+use zbus::{Connection, OwnedObjectPath, OwnedVariant};
 
 const GOA_SERVICE: &str = "org.gnome.OnlineAccounts";
 const GOA_ACCOUNTS_PATH: &str = "/org/gnome/OnlineAccounts/Accounts";
@@ -76,40 +75,40 @@ pub async fn access_token(conn: &Connection, object_path: &str) -> Result<String
         .call_method(
             Some(GOA_SERVICE),
             object_path,
-            OAUTH2_IFACE,
+            Some(OAUTH2_IFACE),
             "GetAccessToken",
             &(),
         )
         .await?;
-    Ok(reply.body::<String>()?)
+    Ok(reply.body().deserialize::<String>()?)
 }
 
 async fn managed_accounts(
     conn: &Connection,
-) -> Result<
-    HashMap<ObjectPath<'static>, HashMap<String, HashMap<String, OwnedValue>>>,
-    GoaError,
-> {
+) -> Result<HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>, GoaError> {
     let reply = conn
         .call_method(
             Some(GOA_SERVICE),
             GOA_ACCOUNTS_PATH,
-            OBJECT_MANAGER_IFACE,
+            Some(OBJECT_MANAGER_IFACE),
             "GetManagedObjects",
             &(),
         )
         .await?;
-    Ok(reply.body()?)
+    let objects = reply.body().deserialize()?;
+    Ok(objects)
 }
 
 fn parse_account(
-    path: &ObjectPath<'static>,
-    interfaces: &HashMap<String, HashMap<String, OwnedValue>>,
+    path: &OwnedObjectPath,
+    interfaces: &HashMap<String, HashMap<String, OwnedVariant>>,
 ) -> Result<Account, GoaError> {
-    let props = interfaces.get(ACCOUNT_IFACE).ok_or(GoaError::MissingProperty {
-        interface: ACCOUNT_IFACE,
-        property: "ProviderType",
-    })?;
+    let props = interfaces
+        .get(ACCOUNT_IFACE)
+        .ok_or(GoaError::MissingProperty {
+            interface: ACCOUNT_IFACE,
+            property: "ProviderType",
+        })?;
 
     let provider_type = string_prop(props, "ProviderType")?.to_string();
     let identity = string_prop(props, "Identity")?.to_string();
@@ -129,23 +128,22 @@ fn parse_account(
 }
 
 fn string_prop<'a>(
-    props: &'a HashMap<String, OwnedValue>,
+    props: &'a HashMap<String, OwnedVariant>,
     name: &'static str,
 ) -> Result<&'a str, GoaError> {
     props
         .get(name)
-        .and_then(|value| value.downcast_ref::<str>())
+        .and_then(|value| value.downcast_ref::<&str>().ok())
         .ok_or(GoaError::MissingProperty {
             interface: ACCOUNT_IFACE,
             property: name,
         })
 }
 
-fn bool_prop(props: &HashMap<String, OwnedValue>, name: &'static str) -> Option<bool> {
+fn bool_prop(props: &HashMap<String, OwnedVariant>, name: &'static str) -> Option<bool> {
     props
         .get(name)
-        .and_then(|value| value.downcast_ref::<bool>())
-        .copied()
+        .and_then(|value| value.downcast_ref::<bool>().ok())
 }
 
 /// Human-readable summary used by `bridgewayctl status`.

@@ -22,7 +22,7 @@ pub mod capabilities {
 }
 
 /// Messages exchanged on the bidirectional control stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Frame {
     /// First message on a fresh connection.
     Hello {
@@ -137,7 +137,8 @@ where
     T: Serialize,
 {
     let payload = postcard::to_allocvec(frame).map_err(|e| ProtocolError::Codec(e.to_string()))?;
-    let len = u32::try_from(payload.len()).map_err(|_| ProtocolError::FrameTooLarge(payload.len()))?;
+    let len =
+        u32::try_from(payload.len()).map_err(|_| ProtocolError::FrameTooLarge(payload.len()))?;
     writer.write_all(&len.to_le_bytes()).await?;
     writer.write_all(&payload).await?;
     writer.flush().await?;

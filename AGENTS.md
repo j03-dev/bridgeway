@@ -1,8 +1,9 @@
 # AGENTS.md
 
 ## Workspace state and boundaries
-- This is the Bridgeway workspace at `/home/manohy/Projects/bridgeway`. Phase 1 scaffolding (Rust workspace + crates) is being added here; check the actual files/manifests before claiming any build/test/lint command.
-- There is no local `.git`; do not assume Bridgeway has its own history or existing commands.
+- This is the Bridgeway workspace at `/home/manohy/Projects/bridgeway`. It is a Rust workspace with `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-daemon` (`bridgewayd` + `bridgewayctl`).
+- Verified commands from this workspace: `cargo check --workspace --all-targets`, `cargo test --workspace`, and the mDNS/QUIC integration test `cargo test -p bridgeway-net --test mesh -- --ignored`.
+- `bridgewayd` uses `BRIDGEWAY_DEV_ACCOUNT_FINGERPRINT` as a dev-only fallback when GOA is unavailable; do not treat it as production auth.
 - Keep all changes inside this directory. Do not scaffold into sibling project directories or the parent workspace.
 - Do not invent build/test/lint commands. Verify against files added here before claiming one.
 - User writes mostly in French; respond in French unless they switch language.
@@ -54,7 +55,7 @@
 - Unidirectional data streams: `FileStreamHeader { transfer_id, filename, mime_type, total_bytes, auto_open }`, `ClipboardPayloadHeader { offer_id, mime_type, total_bytes }`, `MediaStreamHeader { session_id, codec }`, followed by raw/zstd chunks or RTP/NAL packets.
 
 ## Planned workspace layout and stack
-- Rust crates: `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-daemon`, `bridgeway-clipboard`, `bridgeway-media`, `bridgeway-viewer`. Phase 1 adds only the first five plus a `bridgewayctl` CLI binary.
+- Rust crates: `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-daemon`, `bridgeway-clipboard`, `bridgeway-media`, `bridgeway-viewer`. Phase 1 currently contains the first five plus the `bridgewayctl` CLI binary; the others are later phases.
 - Desktop integrations: GJS GNOME Shell extension, Nautilus extension, CLI.
 - Key deps: `tokio`, `quinn`, `rustls`, `rcgen`, `mdns-sd`, `reqwest`, `zbus`, `oo7`, `hmac`, `sha2`, `zstd`, `ashpd`, `reis`, `pipewire`, `gstreamer`, `gstreamer-app`, `gtk4`.
 - Shell UI must show active GOA account, online/nearby PCs, and edge assignments with glowing drop zones; this is optional on niri, where the CLI must expose the same state.
@@ -79,11 +80,11 @@
 - Trust: TOFU + explicit revocation; cloud `trusted-devices.json` is a cache, not an approval server.
 - Media auto-open: **mpv preferred for video**, Loupe for images, Totem as fallback (user: "ok une mpv ça serait bien ... bien sur").
 - Environment: niri first, GNOME optional/basculable; no hard portal version floor yet, degrade gracefully.
-- Immediate next step: scaffold Phase 1 (Rust workspace + `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-daemon`, `bridgewayctl`).
+- Phase 1 scaffold is in place: GOA fingerprint, Ed25519 identity + keyring/file fallback, TOFU trust store, mDNS beacon, QUIC/mTLS mesh, `org.bridgeway.Daemon1` D-Bus API and `bridgewayctl` (`status`, `devices`, `revoke`). The ignored local mesh integration test passes (`cargo test -p bridgeway-net --test mesh -- --ignored`).
 
 ## Remaining open questions
 - Cloud sync backend details (Google `appDataFolder` vs Nextcloud `/Bridgeway/trusted-devices.json`) and offline conflict resolution.
 - Exact GNOME/portal versions and a strict fallback matrix once niri works.
 - Virtual monitor approach (DRM/KMS, virtio, evdi) and whether extended display stays experimental.
 - GNOME Shell extension timeline and the exact niri equivalent for edge zones/keybindings.
-- Whether revocation should be exposed as a D-Bus method in Phase 1 or deferred to Phase 1.5.
+- Cloud sync (`GetAccessToken` → Google/Nextcloud) is stubbed via `SyncAccountDevices` returning the local trust count; real sync and conflict handling remain for Phase 1.5.

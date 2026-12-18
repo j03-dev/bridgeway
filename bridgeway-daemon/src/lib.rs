@@ -1,0 +1,173 @@
+//! Local D-Bus API (`org.bridgeway.Daemon1`) for Bridgeway.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use bridgeway_identity::TrustStore;
+use bridgeway_net::PeerInfo;
+use tokio::sync::{Mutex, RwLock};
+use zbus::interface;
+
+pub const BUS_NAME: &str = "org.bridgeway.Daemon1";
+pub const OBJECT_PATH: &str = "/org/bridgeway/Daemon";
+pub const INTERFACE: &str = "org.bridgeway.Daemon1";
+
+const VALID_EDGES: [&str; 5] = ["left", "right", "top", "bottom", "none"];
+
+/// State served over D-Bus. Shared across the mesh event task and the object
+/// server.
+#[derive(Clone)]
+pub struct Daemon {
+    pub account_available: bool,
+    pub account_provider: String,
+    pub account_identity: String,
+    pub account_label: String,
+    pub account_fingerprint: String,
+    pub peers: Arc<RwLock<HashMap<String, PeerInfo>>>,
+    pub edges: Arc<Mutex<HashMap<String, String>>>,
+    pub trust: Arc<Mutex<TrustStore>>,
+}
+
+#[interface(name = "org.bridgeway.Daemon1")]
+impl Daemon {
+    /// Returns `(available, provider_type, account_fingerprint)`.
+    async fn get_active_account(&self) -> (bool, String, String) {
+        (
+            self.account_available,
+            self.account_provider.clone(),
+            self.account_fingerprint.clone(),
+        )
+    }
+
+    /// Phase 1: returns the number of locally trusted devices. Cloud sync is
+    /// implemented in Phase 1.5.
+    async fn sync_account_devices(&self) -> u32 {
+        self.trust.lock().await.devices().len() as u32
+    }
+
+    /// Returns `(device_id, name, is_online, is_nearby, assigned_edge)` rows.
+    async fn get_account_devices(&self) -> Vec<(String, String, bool, bool, String)> {
+        let trust = self.trust.lock().await;
+        let peers = self.peers.read().await;
+        let edges = self.edges.lock().await;
+
+        let mut ids: HashSet<String> = trust
+            .devices()
+            .iter()
+            .map(|device| device.device_id.clone())
+            .collect();
+        ids.extend(peers.keys().cloned());
+
+        let mut rows: Vec<(String, String, bool, bool, String)> = ids
+            .into_iter()
+            .map(|device_id| {
+                let peer = peers.get(&device_id);
+                let name = peer
+                    .map(|p| p.hostname.clone())
+                    .or_else(|| {
+                        trust
+                            .devices()
+                            .iter()
+                            .find(|d| d.device_id == device_id)
+                            .map(|d| d.hostname.clone())
+                    })
+                    .unwrap_or_default();
+                let online = peer.map(|p| p.online).unwrap_or(false);
+                let nearby = peer.map(|p| p.nearby).unwrap_or(false);
+                let edge = edges
+                    .get(&device_id)
+                    .cloned()
+                    .unwrap_or_else(|| "none".to_string());
+                (device_id, name, online, nearby, edge)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    async fn set_device_edge(&self, device_id: String, edge: String) -> zbus::fdo::Result<()> {
+        if !VALID_EDGES.contains(&edge.as_str()) {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "invalid edge {edge:?}; expected one of {VALID_EDGES:?}"
+            )));
+        }
+        self.edges.lock().await.insert(device_id, edge);
+        Ok(())
+    }
+
+    async fn revoke_device(&self, device_id: String) -> zbus::fdo::Result<bool> {
+        let mut trust = self.trust.lock().await;
+        let removed = trust.revoke(&device_id);
+        if removed {
+            trust
+                .save()
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(format!("cannot save trust store: {e}")))?;
+        }
+        Ok(removed)
+    }
+
+    async fn send_file(
+        &self,
+        _device_id: String,
+        _file_uri: String,
+        _auto_open: bool,
+    ) -> zbus::fdo::Result<String> {
+        Err(zbus::fdo::Error::NotSupported(
+            "file transfers arrive in Phase 2".to_string(),
+        ))
+    }
+
+    async fn cast_window(
+        &self,
+        _device_id: String,
+        _window_title: String,
+    ) -> zbus::fdo::Result<String> {
+        Err(zbus::fdo::Error::NotSupported(
+            "window casting arrives in Phase 4".to_string(),
+        ))
+    }
+
+    async fn cast_screen(
+        &self,
+        _device_id: String,
+        _extend_virtual: bool,
+    ) -> zbus::fdo::Result<String> {
+        Err(zbus::fdo::Error::NotSupported(
+            "screen sharing arrives in Phase 4".to_string(),
+        ))
+    }
+
+    async fn stop_session(&self, _session_id: String) -> zbus::fdo::Result<()> {
+        Err(zbus::fdo::Error::NotSupported(
+            "casting sessions arrive in Phase 4".to_string(),
+        ))
+    }
+
+    #[zbus(signal)]
+    async fn device_status_changed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        device_id: String,
+        name: String,
+        is_online: bool,
+        is_nearby: bool,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn incoming_file_received(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        from_device: String,
+        local_path: String,
+        mime_type: String,
+        auto_opened: bool,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn incoming_cast_started(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        session_id: String,
+        from_device: String,
+        title: String,
+        kind: String,
+    ) -> zbus::Result<()>;
+}

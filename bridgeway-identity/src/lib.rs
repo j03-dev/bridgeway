@@ -5,6 +5,7 @@
 //! the daemon also works on niri (no keyring daemon running).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
@@ -12,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
-const KEYRING_ITEM: &str = "bridgeway-device-key";
-const KEY_FILE: &str = "device_key.der";
+const KEYRING_LABEL: &str = "Bridgeway device identity";
+const IDENTITY_FILE: &str = "device_identity.json";
 const TRUST_FILE: &str = "trusted-devices.json";
 
 /// Stable identity for this installation, including cert and fingerprint.
@@ -25,6 +26,12 @@ pub struct DeviceIdentity {
     pub key_der: Vec<u8>,
     /// SHA-256 of the DER certificate, lowercase hex.
     pub cert_fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyMaterial {
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
 }
 
 /// One entry of `trusted-devices.json`.
@@ -46,8 +53,6 @@ pub enum IdentityError {
     Keyring(String),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("key material is invalid")]
-    InvalidKey,
 }
 
 /// Directory used for local identity cache and offline trust store.
@@ -63,65 +68,126 @@ pub async fn load_or_create_identity() -> Result<DeviceIdentity, IdentityError> 
     let dir = data_dir()?;
     fs::create_dir_all(&dir).await?;
 
-    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
+    let hostname = hostname();
     let device_id = stable_device_id(&hostname);
-    let key_file = dir.join(KEY_FILE);
 
-    let (cert_der, key_der) = match read_key_material(&key_file).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            tracing::warn!("no usable local device key ({err}); generating a new one");
-            let new_pair = generate_key_material(&hostname)?;
-            if let Err(err) = write_key_material(&key_file, &new_pair.1).await {
-                tracing::warn!("keyring/file persistence unavailable: {err}");
-            }
-            new_pair
-        }
-    };
+    if let Some(material) = load_key_material(&dir).await {
+        return Ok(build_identity(device_id, hostname, material));
+    }
 
-    Ok(DeviceIdentity {
+    tracing::info!("generating a new Ed25519 device certificate");
+    let material = generate_key_material(&hostname)?;
+    persist_key_material(&dir, &material).await;
+    Ok(build_identity(device_id, hostname, material))
+}
+
+fn build_identity(device_id: String, hostname: String, material: KeyMaterial) -> DeviceIdentity {
+    DeviceIdentity {
+        cert_fingerprint: cert_fingerprint(&material.cert_der),
         device_id,
         hostname,
-        cert_fingerprint: cert_fingerprint(&cert_der),
-        cert_der,
-        key_der,
-    })
+        cert_der: material.cert_der,
+        key_der: material.key_der,
+    }
 }
 
 /// Generate an Ed25519 self-signed certificate and its PKCS#8 key.
-pub fn generate_key_material(hostname: &str) -> Result<(Vec<u8>, Vec<u8>), IdentityError> {
-    let key_pair = KeyPair::generate(&PKCS_ED25519)?;
+pub fn generate_key_material(hostname: &str) -> Result<KeyMaterial, IdentityError> {
+    let key_pair = KeyPair::generate_for(&PKCS_ED25519)?;
     let params = CertificateParams::new(vec![hostname.to_string()])?;
     let cert = params.self_signed(&key_pair)?;
-    Ok((cert.der().to_vec(), key_pair.serialize_der()))
+    Ok(KeyMaterial {
+        cert_der: cert.der().to_vec(),
+        key_der: key_pair.serialize_der(),
+    })
 }
 
-async fn read_key_material(key_file: &Path) -> Result<(Vec<u8>, Vec<u8>), IdentityError> {
-    if let Ok(key_der) = fs::read(key_file).await {
-        if let Ok(cert_der) = fs::read(key_file.with_extension("cert.der")).await {
-            return Ok((cert_der, key_der));
+async fn load_key_material(dir: &Path) -> Option<KeyMaterial> {
+    if let Some(material) = load_from_keyring().await {
+        return Some(material);
+    }
+
+    let path = dir.join(IDENTITY_FILE);
+    match fs::read(&path).await {
+        Ok(bytes) => match serde_json::from_slice::<KeyMaterial>(&bytes) {
+            Ok(material) => Some(material),
+            Err(err) => {
+                tracing::warn!("ignoring invalid {}: {err}", path.display());
+                None
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            tracing::warn!("cannot read {}: {err}", path.display());
+            None
         }
     }
-    // Keyring support is attempted by `persist_key`; the file is the offline
-    // fallback that also works when no secrets service is available.
-    Err(IdentityError::InvalidKey)
 }
 
-async fn write_key_material(key_file: &Path, key_der: &[u8]) -> Result<(), IdentityError> {
-    restrict_permissions(key_file);
-    fs::write(key_file, key_der).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(key_file, std::fs::Permissions::from_mode(0o600)).await?;
+async fn persist_key_material(dir: &Path, material: &KeyMaterial) {
+    if let Err(err) = store_in_keyring(material).await {
+        tracing::debug!("GNOME Keyring unavailable ({err}); using local key file");
     }
-    Ok(())
+    let path = dir.join(IDENTITY_FILE);
+    match serde_json::to_vec(material) {
+        Ok(json) => {
+            if let Err(err) = fs::write(&path, json).await {
+                tracing::warn!("cannot write {}: {err}", path.display());
+            } else {
+                set_owner_only(&path);
+            }
+        }
+        Err(err) => tracing::warn!("cannot serialize key material: {err}"),
+    }
 }
 
-fn restrict_permissions(_path: &Path) {
-    // Placeholder for platforms without Unix permissions; actual mode is set
-    // in `write_key_material` above.
+fn keyring_attributes() -> [(&'static str, &'static str); 2] {
+    [("application", "bridgeway"), ("purpose", "device-identity")]
 }
+
+async fn load_from_keyring() -> Option<KeyMaterial> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let keyring = oo7::Keyring::new().await.ok()?;
+        let items = keyring.search_items(&keyring_attributes()).await.ok()?;
+        let item = items.into_iter().next()?;
+        let secret = item.secret().await.ok()?;
+        serde_json::from_slice(secret.as_bytes()).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn store_in_keyring(material: &KeyMaterial) -> Result<(), IdentityError> {
+    let json = serde_json::to_vec(material)?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let keyring = oo7::Keyring::new()
+            .await
+            .map_err(|e| IdentityError::Keyring(e.to_string()))?;
+        keyring
+            .create_item(
+                KEYRING_LABEL,
+                &keyring_attributes(),
+                oo7::Secret::Blob(json),
+                true,
+            )
+            .await
+            .map_err(|e| IdentityError::Keyring(e.to_string()))
+    })
+    .await
+    .map_err(|_| IdentityError::Keyring("timed out waiting for secret service".into()))?
+}
+
+#[cfg(unix)]
+fn set_owner_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!("cannot restrict permissions on {}: {err}", path.display());
+    }
+}
+
+#[cfg(not(unix))]
+fn set_owner_only(_path: &Path) {}
 
 /// SHA-256 of a DER certificate, lowercase hex.
 pub fn cert_fingerprint(cert_der: &[u8]) -> String {
@@ -135,6 +201,12 @@ pub fn stable_device_id(hostname: &str) -> String {
         .unwrap_or_else(|_| hostname.to_string());
     let digest = Sha256::digest(format!("bridgeway-device-v1:{machine_id}").as_bytes());
     hex::encode(digest)[..16].to_string()
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
+        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 /// Current unix minute used as the beacon rotation counter.
@@ -170,6 +242,14 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
+    /// Empty store persisted to `path` (custom path or tests).
+    pub fn with_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            devices: Vec::new(),
+        }
+    }
+
     pub async fn load() -> Result<Self, IdentityError> {
         let path = data_dir()?.join(TRUST_FILE);
         let devices = match fs::read_to_string(&path).await {
@@ -244,9 +324,18 @@ mod tests {
     #[test]
     fn beacon_rotates_and_is_stable() {
         let fingerprint = "ab".repeat(32);
-        assert_eq!(beacon_token(&fingerprint, 42), beacon_token(&fingerprint, 42));
-        assert_ne!(beacon_token(&fingerprint, 42), beacon_token(&fingerprint, 43));
-        assert!(beacon_is_valid(&beacon_token(&fingerprint, unix_minute()), &fingerprint));
+        assert_eq!(
+            beacon_token(&fingerprint, 42),
+            beacon_token(&fingerprint, 42)
+        );
+        assert_ne!(
+            beacon_token(&fingerprint, 42),
+            beacon_token(&fingerprint, 43)
+        );
+        assert!(beacon_is_valid(
+            &beacon_token(&fingerprint, unix_minute()),
+            &fingerprint
+        ));
     }
 
     #[test]
@@ -257,9 +346,23 @@ mod tests {
 
     #[test]
     fn key_material_is_ed25519() {
-        let (cert, key) = generate_key_material("laptop-a").unwrap();
-        assert!(!cert.is_empty());
-        assert!(!key.is_empty());
-        assert_eq!(cert_fingerprint(&cert).len(), 64);
+        let material = generate_key_material("laptop-a").unwrap();
+        assert!(!material.cert_der.is_empty());
+        assert!(!material.key_der.is_empty());
+        assert_eq!(cert_fingerprint(&material.cert_der).len(), 64);
+    }
+
+    #[test]
+    fn tofu_trust_and_revoke() {
+        let mut store = TrustStore {
+            path: PathBuf::from("/tmp/bridgeway-test-trust.json"),
+            devices: Vec::new(),
+        };
+        assert!(!store.is_trusted("ff"));
+        assert!(store.trust("dev-a", "laptop-a", "ff").unwrap());
+        assert!(store.is_trusted("ff"));
+        assert!(!store.trust("dev-a", "laptop-a", "ff").unwrap());
+        assert!(store.revoke("dev-a"));
+        assert!(!store.is_trusted("ff"));
     }
 }
