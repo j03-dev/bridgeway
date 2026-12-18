@@ -141,6 +141,10 @@ impl Mesh {
     }
 }
 
+fn is_link_local(v6: &std::net::Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
 fn service_info(config: &MeshConfig, port: u16) -> Result<ServiceInfo, NetError> {
     let token = beacon_token(&config.account_fingerprint, unix_minute());
     let props: HashMap<String, String> = HashMap::from([
@@ -148,7 +152,14 @@ fn service_info(config: &MeshConfig, port: u16) -> Result<ServiceInfo, NetError>
         ("hostname".to_string(), config.identity.hostname.clone()),
         ("beacon_token".to_string(), token),
     ]);
-    let host = format!("{}.local.", config.identity.hostname);
+    let short_host = config
+        .identity
+        .hostname
+        .split('.')
+        .next()
+        .filter(|label| !label.is_empty())
+        .unwrap_or("bridgeway");
+    let host = format!("{short_host}.local.");
     ServiceInfo::new(
         SERVICE_TYPE,
         &config.identity.device_id,
@@ -250,11 +261,25 @@ fn spawn_browse_loop(
                     else {
                         continue;
                     };
-                    let Some(ip) = resolved.addresses.iter().next() else {
+                    if resolved.addresses.is_empty() {
                         tracing::debug!("service {device_id} resolved without addresses");
                         continue;
-                    };
-                    let addr = SocketAddr::new(ip.to_ip_addr(), resolved.port);
+                    }
+                    let mut candidates: Vec<std::net::IpAddr> = resolved
+                        .addresses
+                        .iter()
+                        .map(|ip| ip.to_ip_addr())
+                        .collect();
+                    // Prefer routable IPv4 over loopback and IPv6 link-local, whose
+                    // scope id is lost when converted to a plain SocketAddr.
+                    candidates.sort_by_key(|ip| match ip {
+                        std::net::IpAddr::V4(v4) if !v4.is_loopback() => 0,
+                        std::net::IpAddr::V4(_) => 1,
+                        std::net::IpAddr::V6(v6) if !v6.is_loopback() && !is_link_local(v6) => 2,
+                        std::net::IpAddr::V6(v6) if !v6.is_loopback() => 3,
+                        std::net::IpAddr::V6(_) => 4,
+                    });
+                    let addr = SocketAddr::new(candidates[0], resolved.port);
 
                     {
                         let mut state = state.write().await;
