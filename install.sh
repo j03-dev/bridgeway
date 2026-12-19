@@ -21,7 +21,7 @@ fi
 [[ $# -eq 0 ]] || fail "unknown argument: $1 (use --help)"
 [[ "$EUID" -ne 0 ]] || fail "run as your regular user, without sudo"
 
-for command in cargo gnome-extensions install pkg-config; do
+for command in cargo install pkg-config; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
 
@@ -53,12 +53,12 @@ install -m 0644 \
     "$ROOT_DIR/gnome-extension/metadata.json" \
     "$ROOT_DIR/gnome-extension/extension.js" \
     "$EXTENSION_DIR/"
-gnome-extensions enable "$EXTENSION_UUID"
 
 printf '\nBridgeway is installed for this user. Repeat on the other GNOME PC.\n'
 printf 'CLI:            %s/bridgewayctl\n' "$BIN_DIR"
 printf 'Start daemon:   %s/bridgewayd\n' "$BIN_DIR"
-printf 'If the extension menu does not appear, log out and back in to GNOME.\n'
+printf 'Enable the extension yourself in GNOME Extensions, or run: gnome-extensions enable %s\n' "$EXTENSION_UUID"
+printf 'If the menu does not appear after enabling, log out and back in to GNOME.\n'
 
 if ! command -v gst-launch-1.0 >/dev/null 2>&1 || ! command -v gst-inspect-1.0 >/dev/null 2>&1; then
     printf 'Warning: GStreamer tools are missing; window capture/playback requires GStreamer and its PipeWire/H.264 plugins.\n' >&2
