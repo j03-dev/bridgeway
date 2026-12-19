@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use bridgeway_identity::{DeviceIdentity, TrustStore, cert_fingerprint, generate_key_material};
 use bridgeway_net::{
-    IncomingClipboardOffer, IncomingClipboardPayload, Mesh, MeshConfig, MeshEvent, PeerInfo,
+    IncomingClipboardFile, IncomingClipboardOffer, IncomingClipboardPayload, Mesh, MeshConfig,
+    MeshEvent, PeerInfo,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -103,6 +104,32 @@ async fn wait_clipboard_payload(
     })
     .await
     .expect("timed out waiting for clipboard payload")
+}
+
+async fn wait_clipboard_files(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_offer: &str,
+    expected_count: usize,
+) -> Vec<IncomingClipboardFile> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut files = Vec::with_capacity(expected_count);
+        while files.len() < expected_count {
+            match rx.recv().await {
+                Some(MeshEvent::IncomingClipboardFile(file))
+                    if file.from_device == expected_from && file.offer_id == expected_offer =>
+                {
+                    files.push(file);
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+        files.sort_by_key(|file| file.file_index);
+        files
+    })
+    .await
+    .expect("timed out waiting for clipboard files")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -208,6 +235,47 @@ async fn two_peers_discover_and_connect() {
     assert_eq!(received.mime_type, "text/plain;charset=utf-8");
     assert_eq!(received.total_bytes, clipboard_data.len() as u64);
     assert_eq!(received.data, clipboard_data);
+
+    let clipboard_file_dir = tempfile::tempdir().unwrap();
+    let first_path = clipboard_file_dir.path().join("first.txt");
+    let second_path = clipboard_file_dir.path().join("second.png");
+    let first_data = b"first clipboard file".to_vec();
+    let second_data = b"second clipboard file".to_vec();
+    tokio::fs::write(&first_path, &first_data).await.unwrap();
+    tokio::fs::write(&second_path, &second_data).await.unwrap();
+    let delivered = mesh_a
+        .publish_clipboard_files("file-offer-1".to_string(), vec![first_path, second_path])
+        .await
+        .expect("publish clipboard files");
+    assert_eq!(delivered, 1);
+    let eager_transfer = tokio::time::timeout(
+        Duration::from_millis(250),
+        wait_clipboard_files(&mut rx_b, "aaaaaaaaaaaaaaaa", "file-offer-1", 2),
+    )
+    .await;
+    assert!(
+        eager_transfer.is_err(),
+        "files must wait for a paste request"
+    );
+
+    mesh_b
+        .request_clipboard_files("aaaaaaaaaaaaaaaa", "file-offer-1")
+        .await
+        .expect("request clipboard files on paste");
+    let files = wait_clipboard_files(&mut rx_b, "aaaaaaaaaaaaaaaa", "file-offer-1", 2).await;
+    assert_eq!(files[0].file_index, 0);
+    assert_eq!(files[1].file_index, 1);
+    assert_eq!(files[0].file_count, 2);
+    assert_eq!(files[0].filename, "first.txt");
+    assert_eq!(files[1].filename, "second.png");
+    assert_eq!(
+        tokio::fs::read(&files[0].local_path).await.unwrap(),
+        first_data
+    );
+    assert_eq!(
+        tokio::fs::read(&files[1].local_path).await.unwrap(),
+        second_data
+    );
 
     mesh_a.shutdown();
     mesh_b.shutdown();

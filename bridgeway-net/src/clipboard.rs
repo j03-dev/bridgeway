@@ -8,14 +8,15 @@
 //! from the local clipboard / offer cache when the request arrives.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use bridgeway_proto::{
-    CHUNK_SIZE, ClipboardPayloadHeader, DataStreamHeader, MAX_CLIPBOARD_BYTES, read_chunk,
-    read_frame, write_chunk, write_frame,
+    CHUNK_SIZE, ClipboardFileHeader, ClipboardPayloadHeader, DataStreamHeader, MAX_CLIPBOARD_BYTES,
+    MAX_CLIPBOARD_FILES, read_chunk, read_frame, write_chunk, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use crate::NetError;
+use crate::{NetError, transfer};
 
 /// A locally published clipboard snapshot kept so remote peers can lazily
 /// request individual MIME payloads.
@@ -129,6 +130,61 @@ pub(crate) async fn serve_clipboard_request(
     Ok(())
 }
 
+/// Write a clipboard file stream: tagged header frame + raw/zstd chunks.
+pub(crate) async fn write_clipboard_file_stream<W>(
+    writer: &mut W,
+    header: &ClipboardFileHeader,
+    path: &Path,
+) -> Result<(), NetError>
+where
+    W: AsyncWrite + Unpin,
+{
+    write_frame(writer, &DataStreamHeader::ClipboardFile(header.clone())).await?;
+    transfer::write_file_chunks(writer, path, header.total_bytes, header.compression).await
+}
+
+/// Receive a clipboard file stream after its header was decoded and save it
+/// under `download_dir` with a sanitized, unique filename.
+pub(crate) async fn read_clipboard_file<R>(
+    reader: &mut R,
+    header: &ClipboardFileHeader,
+    download_dir: &Path,
+) -> Result<PathBuf, NetError>
+where
+    R: AsyncRead + Unpin,
+{
+    if header.offer_id.trim().is_empty() || header.offer_id.len() > 128 {
+        return Err(NetError::Clipboard(
+            "clipboard file header has an invalid offer_id".to_string(),
+        ));
+    }
+    if header.file_count == 0 || header.file_count as usize > MAX_CLIPBOARD_FILES {
+        return Err(NetError::Clipboard(format!(
+            "clipboard file header has invalid file_count {}",
+            header.file_count
+        )));
+    }
+    if header.file_index >= header.file_count {
+        return Err(NetError::Clipboard(format!(
+            "clipboard file index {} out of range for {} file(s)",
+            header.file_index, header.file_count
+        )));
+    }
+    if header.filename.trim().is_empty() || header.mime_type.trim().is_empty() {
+        return Err(NetError::Clipboard(
+            "clipboard file header is missing filename or mime type".to_string(),
+        ));
+    }
+    transfer::receive_file_chunks(
+        reader,
+        &header.filename,
+        header.total_bytes,
+        header.compression,
+        download_dir,
+    )
+    .await
+}
+
 /// Decode the next unidirectional stream header once accepted from QUIC.
 pub(crate) async fn read_data_stream_header<R>(reader: &mut R) -> Result<DataStreamHeader, NetError>
 where
@@ -214,6 +270,63 @@ mod tests {
             panic!("expected clipboard stream header");
         };
         assert!(read_clipboard_payload(&mut reader, &header).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn clipboard_file_stream_round_trip() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("shot.png");
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i * 37 % 256) as u8).collect();
+        tokio::fs::write(&src, &data).await.unwrap();
+        let header = ClipboardFileHeader {
+            offer_id: "offer-files-1".to_string(),
+            file_index: 0,
+            file_count: 1,
+            filename: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            total_bytes: data.len() as u64,
+            compression: transfer::compression_for_mime("image/png"),
+        };
+        let (mut writer, mut reader) = duplex(256 * 1024);
+        let sent_header = header.clone();
+        let sent_path = src.clone();
+        let task = tokio::spawn(async move {
+            write_clipboard_file_stream(&mut writer, &sent_header, &sent_path)
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let decoded: DataStreamHeader = read_frame(&mut reader).await.unwrap();
+        let DataStreamHeader::ClipboardFile(decoded_header) = decoded else {
+            panic!("expected clipboard file stream header");
+        };
+        assert_eq!(decoded_header, header);
+        let local_path = read_clipboard_file(&mut reader, &decoded_header, dst_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(local_path, dst_dir.path().join("shot.png"));
+        assert_eq!(tokio::fs::read(&local_path).await.unwrap(), data);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_clipboard_file_header() {
+        let dst = tempfile::tempdir().unwrap();
+        let (_writer, mut reader) = duplex(4096);
+        let header = ClipboardFileHeader {
+            offer_id: "offer-bad".to_string(),
+            file_index: 1,
+            file_count: 1,
+            filename: "evil".to_string(),
+            mime_type: "text/plain".to_string(),
+            total_bytes: 0,
+            compression: Compression::None,
+        };
+        let err = read_clipboard_file(&mut reader, &header, dst.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NetError::Clipboard(_)));
     }
 
     #[tokio::test]

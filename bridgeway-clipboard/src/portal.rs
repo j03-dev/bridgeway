@@ -28,6 +28,9 @@ pub(crate) struct PortalBackend {
     session: Session<RemoteDesktop>,
     /// `(canonical_mime, serial)` for pending `SelectionTransfer` requests.
     pending: Mutex<VecDeque<(String, u32)>>,
+    /// Payload written locally with [`Self::write_local`] (e.g. received
+    /// clipboard files) to serve on `SelectionTransfer`.
+    owned_payload: Mutex<Option<(String, Vec<u8>)>>,
 }
 
 fn portal_error(err: ashpd::Error) -> ClipboardError {
@@ -74,6 +77,7 @@ impl PortalBackend {
             clipboard,
             session,
             pending: Mutex::new(VecDeque::new()),
+            owned_payload: Mutex::new(None),
         });
         {
             let backend = backend.clone();
@@ -89,6 +93,35 @@ impl PortalBackend {
             });
         }
         Ok(backend)
+    }
+
+    /// Overwrite the local selection with one canonical MIME payload and keep
+    /// it so a local paste can be served through `SelectionTransfer`.
+    pub(crate) async fn write_local(
+        &self,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<(), ClipboardError> {
+        let canonical = canonical_mime(mime_type).ok_or_else(|| {
+            ClipboardError::Unsupported(format!("unsupported clipboard MIME type: {mime_type}"))
+        })?;
+        *self.owned_payload.lock().await = Some((canonical.to_string(), data.to_vec()));
+        self.clipboard
+            .set_selection(
+                &self.session,
+                SetSelectionOptions::default().set_mime_types(&[canonical]),
+            )
+            .await
+            .map_err(portal_error)
+    }
+
+    pub(crate) async fn local_payload(&self, mime_type: &str) -> Option<Vec<u8>> {
+        let canonical = canonical_mime(mime_type)?;
+        let owned = self.owned_payload.lock().await;
+        owned
+            .as_ref()
+            .filter(|(mime, _)| mime == canonical)
+            .map(|(_, data)| data.clone())
     }
 
     /// Claim the local clipboard selection for the offered MIME types. Data is
@@ -111,6 +144,7 @@ impl PortalBackend {
                 "remote clipboard offer has no supported MIME types".to_string(),
             ));
         }
+        *self.owned_payload.lock().await = None;
         self.clipboard
             .set_selection(
                 &self.session,
