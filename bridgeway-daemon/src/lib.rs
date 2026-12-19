@@ -129,6 +129,7 @@ impl Daemon {
                             .map(|d| d.hostname.clone())
                     })
                     .unwrap_or_default();
+                let name = device_label(&name, &device_id);
                 let online = peer.map(|p| p.online).unwrap_or(false);
                 let nearby = peer.map(|p| p.nearby).unwrap_or(false);
                 let edge = edges
@@ -298,6 +299,16 @@ fn validate_cast_window_args(device_id: &str, window_title: &str) -> zbus::fdo::
     Ok(())
 }
 
+fn device_label(hostname: &str, device_id: &str) -> String {
+    let name = if hostname.trim().is_empty() {
+        "Bridgeway PC"
+    } else {
+        hostname.trim()
+    };
+    let short_id: String = device_id.chars().take(8).collect();
+    format!("{name} · {short_id}")
+}
+
 fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -321,7 +332,19 @@ fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_file_uri, validate_cast_window_args};
+    use super::{device_label, resolve_file_uri, validate_cast_window_args};
+
+    #[test]
+    fn device_labels_disambiguate_pcs_with_the_same_hostname() {
+        assert_eq!(
+            device_label("customer.isp.example", "33e21e1c0e353914"),
+            "customer.isp.example · 33e21e1c"
+        );
+        assert_eq!(
+            device_label("", "7ab4dc201d23c36b"),
+            "Bridgeway PC · 7ab4dc20"
+        );
+    }
 
     #[test]
     fn resolves_file_uris_and_plain_paths() {

@@ -47,7 +47,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let sync_notify = Arc::new(Notify::new());
 
     tracing::info!(
-        "device {} ({}) cert fingerprint {}",
+        "local device_id={} hostname={} cert_fingerprint={}",
         identity.device_id,
         identity.hostname,
         identity.cert_fingerprint
@@ -173,7 +173,7 @@ fn spawn_mesh_events(
                         .await
                         .insert(peer.device_id.clone(), peer.clone());
                     tracing::info!(
-                        "peer {} ({}) online={} nearby={}",
+                        "remote peer device_id={} hostname={} online={} nearby={}",
                         peer.device_id,
                         peer.hostname,
                         peer.online,

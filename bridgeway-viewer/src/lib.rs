@@ -64,6 +64,38 @@ fn gtk_application_arguments(arguments: impl IntoIterator<Item = String>) -> Vec
     arguments.into_iter().take(1).collect()
 }
 
+#[cfg(any(feature = "gtk-ui", test))]
+fn decoder_pipeline_arguments(decoder: &str, dimensions: &str) -> Vec<String> {
+    [
+        "-q",
+        "fdsrc",
+        "fd=0",
+        "do-timestamp=true",
+        "!",
+        "h264parse",
+        "!",
+        decoder,
+        "!",
+        "videoconvert",
+        "!",
+        "videoscale",
+        "!",
+        dimensions,
+        "!",
+        "fdsink",
+        "fd=1",
+        "sync=false",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[cfg(any(feature = "gtk-ui", test))]
+fn short_device_id(device_id: &str) -> String {
+    device_id.chars().take(8).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerState {
     AwaitingDecision,
@@ -176,8 +208,8 @@ pub mod gtk_ui {
                 .build();
             let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
             let prompt = gtk4::Label::new(Some(&format!(
-                "{} is sharing “{}” ({}×{}). Accept this window cast?",
-                activation_offer.from_device,
+                "Incoming cast to this PC from PC {}: “{}” ({}×{}). Accept?",
+                crate::short_device_id(&activation_offer.from_device),
                 activation_offer.title,
                 activation_offer.width,
                 activation_offer.height
@@ -519,22 +551,7 @@ pub mod gtk_ui {
             offer.width, offer.height
         );
         let mut child = Command::new("gst-launch-1.0")
-            .args([
-                "-q",
-                "fdsrc",
-                "fd=0",
-                "do-timestamp=true",
-                "!",
-                "h264parse",
-                "!",
-                decoder,
-                "!",
-                "videoconvert",
-                "!",
-                "videoscale",
-            ])
-            .arg(&dimensions)
-            .args(["!", "fdsink", "fd=1", "sync=false"])
+            .args(crate::decoder_pipeline_arguments(decoder, &dimensions))
             .stdin(Stdio::inherit())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -614,7 +631,8 @@ mod tests {
     use bridgeway_proto::InputEventType;
 
     use super::{
-        ViewerMessage, ViewerSession, ViewerState, WindowOffer, gtk_application_arguments,
+        ViewerMessage, ViewerSession, ViewerState, WindowOffer, decoder_pipeline_arguments,
+        gtk_application_arguments, short_device_id,
     };
 
     fn offer() -> WindowOffer {
@@ -644,6 +662,26 @@ mod tests {
             gtk_application_arguments(arguments),
             vec!["bridgeway-viewer".to_owned()]
         );
+    }
+
+    #[test]
+    fn decoder_pipeline_connects_raw_video_caps_with_a_separator() {
+        let arguments = decoder_pipeline_arguments(
+            "avdec_h264",
+            "video/x-raw,format=BGRA,width=1920,height=1080",
+        );
+        let caps_index = arguments
+            .iter()
+            .position(|argument| argument.starts_with("video/x-raw"))
+            .unwrap();
+
+        assert_eq!(arguments[caps_index - 1], "!");
+        assert_eq!(arguments[caps_index + 1], "!");
+    }
+
+    #[test]
+    fn incoming_sender_label_uses_a_short_device_id() {
+        assert_eq!(short_device_id("33e21e1c0e353914"), "33e21e1c");
     }
 
     #[test]
