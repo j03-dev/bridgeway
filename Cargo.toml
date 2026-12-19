@@ -42,3 +42,7 @@ oo7 = "0.7"
 dirs = "6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 clap = { version = "4", features = ["derive"] }
+zstd = "0.14"
+mime_guess = "2"
+url = "2"
+tempfile = "3"

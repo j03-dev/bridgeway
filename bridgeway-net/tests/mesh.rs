@@ -41,6 +41,25 @@ async fn wait_online(
     .expect("timed out waiting for peer to come online")
 }
 
+async fn wait_incoming(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+) -> bridgeway_net::IncomingFile {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::IncomingFile(file)) if file.from_device == expected_from => {
+                    return file;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for incoming file")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires multicast DNS on the local network"]
 async fn two_peers_discover_and_connect() {
@@ -60,10 +79,13 @@ async fn two_peers_discover_and_connect() {
         "/tmp/opencode/bridgeway-test-b.json",
     ))));
 
+    let download_a = tempfile::tempdir().unwrap();
+    let download_b = tempfile::tempdir().unwrap();
     let (mesh_a, mut rx_a) = Mesh::start(MeshConfig {
         account_fingerprint: fingerprint.clone(),
         identity: a,
         trust: trust_a.clone(),
+        download_dir: Some(download_a.path().to_path_buf()),
     })
     .await
     .expect("mesh A starts");
@@ -71,6 +93,7 @@ async fn two_peers_discover_and_connect() {
         account_fingerprint: fingerprint,
         identity: b,
         trust: trust_b.clone(),
+        download_dir: Some(download_b.path().to_path_buf()),
     })
     .await
     .expect("mesh B starts");
@@ -82,6 +105,25 @@ async fn two_peers_discover_and_connect() {
 
     assert!(trust_a.lock().await.is_trusted(&b_fp));
     assert!(trust_b.lock().await.is_trusted(&a_fp));
+
+    let source_dir = tempfile::tempdir().unwrap();
+    let source_path = source_dir.path().join("hello.txt");
+    let payload = b"bridgeway file transfer\n".repeat(500);
+    tokio::fs::write(&source_path, &payload).await.unwrap();
+    let transfer_id = mesh_a
+        .send_file("bbbbbbbbbbbbbbbb", &source_path, true)
+        .await
+        .expect("send file");
+    let incoming = wait_incoming(&mut rx_b, "aaaaaaaaaaaaaaaa").await;
+    assert_eq!(incoming.transfer_id, transfer_id);
+    assert!(incoming.auto_open);
+    assert_eq!(incoming.mime_type, "text/plain");
+    assert_eq!(incoming.local_path, download_b.path().join("hello.txt"));
+    assert_eq!(incoming.total_bytes, payload.len() as u64);
+    assert_eq!(
+        tokio::fs::read(&incoming.local_path).await.unwrap(),
+        payload
+    );
 
     mesh_a.shutdown();
     mesh_b.shutdown();

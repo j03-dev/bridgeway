@@ -1,6 +1,8 @@
 //! `bridgewayctl` — inspect the Bridgeway daemon over session D-Bus.
 //! Works on niri and any other Wayland compositor without GNOME Shell.
 
+use std::path::PathBuf;
+
 use bridgeway_daemon::{BUS_NAME, INTERFACE, OBJECT_PATH};
 use clap::{Parser, Subcommand};
 
@@ -21,6 +23,17 @@ enum Command {
     Revoke { device_id: String },
     /// Sync the trusted-devices cache with the account cloud folder.
     Sync,
+    /// Send a file to a trusted online device.
+    Send {
+        /// Target device ID or hostname.
+        #[arg(long)]
+        to: String,
+        /// Auto-open the file on the receiver (mpv for video, Loupe for images).
+        #[arg(long)]
+        show: bool,
+        /// File path or file:// URI to send.
+        file: String,
+    },
 }
 
 #[tokio::main]
@@ -66,8 +79,67 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let count: u32 = reply.body().deserialize()?;
             println!("synced: {count} trusted device(s)");
         }
+        Command::Send { to, show, file } => {
+            let (device_id, name) = resolve_target(&proxy, &to).await?;
+            let path = resolve_input_path(&file)?;
+            let absolute = std::fs::canonicalize(&path)?;
+            let file_uri = url::Url::from_file_path(&absolute)
+                .map_err(|_| format!("cannot build file URI for {}", absolute.display()))?
+                .to_string();
+            let reply = proxy
+                .call_method("SendFile", &(device_id.as_str(), file_uri.as_str(), show))
+                .await?;
+            let transfer_id: String = reply.body().deserialize()?;
+            println!(
+                "sending {} to {name} ({device_id}) as transfer {transfer_id}",
+                absolute.display()
+            );
+        }
     }
     Ok(())
+}
+
+async fn resolve_target(
+    proxy: &zbus::Proxy<'_>,
+    query: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let reply = proxy.call_method("GetAccountDevices", &()).await?;
+    let devices: Vec<(String, String, bool, bool, String)> = reply.body().deserialize()?;
+    let matches = |id: &str, name: &str| {
+        if id == query {
+            return true;
+        }
+        if name.is_empty() {
+            return false;
+        }
+        name.eq_ignore_ascii_case(query)
+            || name
+                .split('.')
+                .next()
+                .is_some_and(|short| short.eq_ignore_ascii_case(query))
+    };
+    if let Some((id, name, true, _, _)) = devices
+        .iter()
+        .find(|(id, name, online, _, _)| *online && matches(id, name))
+    {
+        return Ok((id.clone(), name.clone()));
+    }
+    if let Some((id, name, false, _, _)) =
+        devices.iter().find(|(id, name, _, _, _)| matches(id, name))
+    {
+        return Err(format!("device {id} ({name}) is offline").into());
+    }
+    Err(format!("no known device matches {query:?}; run `bridgewayctl devices`").into())
+}
+
+fn resolve_input_path(file: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(rest) = file.strip_prefix("file://") {
+        let url = url::Url::parse(&format!("file://{rest}"))?;
+        url.to_file_path()
+            .map_err(|_| format!("invalid file URI: {file}").into())
+    } else {
+        Ok(PathBuf::from(file))
+    }
 }
 
 async fn print_devices(proxy: &zbus::Proxy<'_>) -> Result<(), Box<dyn std::error::Error>> {

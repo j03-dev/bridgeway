@@ -18,6 +18,10 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zstd.workspace = true
+mime_guess.workspace = true
+dirs.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+tempfile.workspace = true

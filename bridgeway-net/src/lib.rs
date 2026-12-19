@@ -7,8 +7,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+pub mod transfer;
 
 use bridgeway_identity::{
     DeviceIdentity, TrustOutcome, TrustStore, beacon_is_valid, beacon_token, cert_fingerprint,
@@ -40,6 +43,18 @@ pub struct PeerInfo {
 #[derive(Debug, Clone)]
 pub enum MeshEvent {
     PeerStatus(PeerInfo),
+    IncomingFile(IncomingFile),
+}
+
+/// A file received from a trusted peer and saved locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingFile {
+    pub from_device: String,
+    pub transfer_id: String,
+    pub local_path: PathBuf,
+    pub mime_type: String,
+    pub auto_open: bool,
+    pub total_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -48,6 +63,8 @@ pub struct MeshConfig {
     pub account_fingerprint: String,
     pub identity: DeviceIdentity,
     pub trust: Arc<Mutex<TrustStore>>,
+    /// Exact directory for incoming files; defaults to `~/Downloads/Bridgeway`.
+    pub download_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +83,8 @@ pub enum NetError {
     Identity(#[from] bridgeway_identity::IdentityError),
     #[error("configuration error: {0}")]
     Config(String),
+    #[error("file transfer error: {0}")]
+    Transfer(String),
 }
 
 #[derive(Default)]
@@ -73,6 +92,7 @@ struct MeshState {
     peers: HashMap<String, PeerInfo>,
     connected: HashSet<String>,
     connecting: HashSet<String>,
+    connections: HashMap<String, quinn::Connection>,
 }
 
 /// Running mesh: owns the QUIC endpoint and the mDNS daemon.
@@ -134,6 +154,49 @@ impl Mesh {
         let mut peers: Vec<_> = state.peers.values().cloned().collect();
         peers.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         peers
+    }
+
+    /// Start sending `path` to a connected trusted peer. Returns the transfer
+    /// ID immediately; the transfer continues in the background.
+    pub async fn send_file(
+        &self,
+        device_id: &str,
+        path: &Path,
+        auto_open: bool,
+    ) -> Result<String, NetError> {
+        let metadata = tokio::fs::metadata(path).await?;
+        if !metadata.is_file() {
+            return Err(NetError::Transfer(format!(
+                "not a regular file: {}",
+                path.display()
+            )));
+        }
+        let conn = {
+            let state = self.state.read().await;
+            state.connections.get(device_id).cloned()
+        }
+        .ok_or_else(|| NetError::Transfer(format!("device {device_id} is not online")))?;
+
+        let transfer_id = transfer::new_transfer_id();
+        let path = path.to_path_buf();
+        let task_transfer_id = transfer_id.clone();
+        tokio::spawn(async move {
+            let outcome = async {
+                let mut send = conn
+                    .open_uni()
+                    .await
+                    .map_err(|err| NetError::Transfer(format!("open data stream: {err}")))?;
+                transfer::write_file_stream(&mut send, &path, &task_transfer_id, auto_open).await?;
+                send.finish()
+                    .map_err(|err| NetError::Transfer(format!("finish data stream: {err}")))?;
+                Ok::<(), NetError>(())
+            }
+            .await;
+            if let Err(err) = outcome {
+                tracing::warn!("file transfer {task_transfer_id} failed: {err}");
+            }
+        });
+        Ok(transfer_id)
     }
 
     pub fn shutdown(&self) {
@@ -479,6 +542,7 @@ async fn handle_connection(
     {
         let mut state = state.write().await;
         state.connected.insert(device_id.clone());
+        state.connections.insert(device_id.clone(), conn.clone());
     }
     upsert_online_peer(
         &state,
@@ -492,6 +556,9 @@ async fn handle_connection(
         },
     )
     .await;
+
+    let download_dir = transfer::resolve_download_dir(config.download_dir.as_deref());
+    spawn_uni_accept_loop(conn.clone(), device_id.clone(), download_dir, tx.clone());
 
     let status = Frame::PeerStatus {
         device_id: config.identity.device_id.clone(),
@@ -532,9 +599,17 @@ async fn handle_connection(
         }
     }
 
-    state.write().await.connected.remove(&device_id);
     let changed = {
         let mut state = state.write().await;
+        state.connected.remove(&device_id);
+        if state
+            .connections
+            .get(&device_id)
+            .map(|connection| connection.stable_id())
+            == Some(conn.stable_id())
+        {
+            state.connections.remove(&device_id);
+        }
         if let Some(peer) = state.peers.get_mut(&device_id) {
             peer.online = false;
             true
@@ -547,6 +622,52 @@ async fn handle_connection(
     }
     conn.close(quinn::VarInt::from_u32(0), b"bye");
     Ok(())
+}
+
+fn spawn_uni_accept_loop(
+    conn: quinn::Connection,
+    from_device: String,
+    download_dir: PathBuf,
+    tx: mpsc::Sender<MeshEvent>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let mut recv = match conn.accept_uni().await {
+                Ok(recv) => recv,
+                Err(err) => {
+                    tracing::debug!("unidirectional stream accept from {from_device} ended: {err}");
+                    break;
+                }
+            };
+            let from_device = from_device.clone();
+            let download_dir = download_dir.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                match transfer::read_file_stream(&mut recv, &download_dir).await {
+                    Ok(received) => {
+                        tracing::info!(
+                            "received file {} ({} bytes) from {from_device}",
+                            received.local_path.display(),
+                            received.total_bytes
+                        );
+                        let _ = tx
+                            .send(MeshEvent::IncomingFile(IncomingFile {
+                                from_device,
+                                transfer_id: received.transfer_id,
+                                local_path: received.local_path,
+                                mime_type: received.mime_type,
+                                auto_open: received.auto_open,
+                                total_bytes: received.total_bytes,
+                            }))
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!("file transfer from {from_device} failed: {err}");
+                    }
+                }
+            });
+        }
+    });
 }
 
 async fn upsert_online_peer(

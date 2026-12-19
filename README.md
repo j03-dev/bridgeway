@@ -10,10 +10,10 @@ with the goal of Handoff/AirDrop-like behavior:
 - Screen mirroring / extended display
 - Cross-screen cursor and keyboard (Universal Control)
 
-**Status: Phase 1 + Phase 1.5 cloud trust sync.** Identity, discovery, TOFU
-trust, the QUIC mesh and cloud sync of `trusted-devices.json` work (with
-backend caveats below). Clipboard, file transfer, casting and desktop UI are
-not implemented yet. See [Roadmap](#roadmap).
+**Status: Phase 1 + Phase 1.5 + file/image drop (Phase 2).** Identity,
+discovery, TOFU trust, the QUIC mesh, cloud sync of `trusted-devices.json` and
+file/image transfer over QUIC work. Universal Clipboard, casting and desktop UI
+are not implemented yet. See [Roadmap](#roadmap).
 
 ## Current status
 
@@ -25,10 +25,11 @@ not implemented yet. See [Roadmap](#roadmap).
 | TOFU trust store (`trusted-devices.json`) | ✅ Implemented |
 | Rotating HMAC beacon advertised over mDNS | ✅ Implemented |
 | QUIC/mTLS mesh with certificate fingerprint check | ✅ Implemented |
-| Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods |
-| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync` |
+| Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods + `SendFile` |
+| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send` |
 | Cloud sync of `trusted-devices.json` | ✅ Google Drive (when GOA grants Drive scope) / Nextcloud/ownCloud/WebDAV |
-| Clipboard, file/image transfer | ⏳ Phase 2 |
+| File/image drop over QUIC (`SendFile`, zstd/raw chunks, auto-open) | ✅ Implemented |
+| Universal Clipboard | ⏳ Phase 2 |
 | GNOME Shell Quick Settings, edge drop zones, Nautilus menu | ⏳ Phase 3 |
 | Window/screen cast, GTK4 viewer | ⏳ Phase 4 |
 | Universal Control / libei | ⏳ Phase 5 |
@@ -78,8 +79,20 @@ not implemented yet. See [Roadmap](#roadmap).
   `device_id`; a certificate-fingerprint conflict keeps the local pinned
   entry and logs a warning; same-fingerprint entries keep the highest
   `last_seen`.
+- **File/image drop**: `SendFile(device_id, file_uri, auto_open)` opens a
+  unidirectional QUIC stream carrying `FileStreamHeader` followed by
+  length-prefixed chunks. PNG/JPEG/MP4 (and other already-compressed formats)
+  are sent raw; other files are chunk-compressed with zstd. The receiver
+  writes to a temporary `.part` file, verifies the declared size, atomically
+  renames into `~/Downloads/Bridgeway/` (override with
+  `BRIDGEWAY_DOWNLOAD_DIR`; collisions get a ` (1)` suffix; filenames are
+  sanitized against path traversal) and emits `IncomingFileReceived`. With
+  `--show`/`auto_open=true`, video opens with **mpv** and images with
+  **Loupe**, falling back to **Totem** when the preferred viewer is missing.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
-  bidirectional control stream (`bridgeway-proto`).
+  bidirectional control stream (`bridgeway-proto`); file streams use a
+  `postcard` header frame followed by raw 64 KiB chunks (little-endian `u32`
+  length prefix) or zstd-compressed chunks.
 
 ## Requirements
 
@@ -138,6 +151,9 @@ In another terminal:
 ./target/release/bridgewayctl devices
 ./target/release/bridgewayctl revoke <device_id>
 ./target/release/bridgewayctl sync
+# Send a file; --show requests auto-open on the receiver
+./target/release/bridgewayctl send --to "<device_id or hostname>" ./screenshot.png
+./target/release/bridgewayctl send --show --to "<device_id or hostname>" ./video.mp4
 ```
 
 Example `status` output once two PCs are connected:
@@ -177,7 +193,7 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `GetAccountDevices` | `() -> a(ssbbs)` | `(device_id, name, is_online, is_nearby, assigned_edge)` |
 | `SetDeviceEdge` | `(ss)` | `device_id`, one of `left`, `right`, `top`, `bottom`, `none` |
 | `RevokeDevice` | `(s) -> b` | Remove a device from local trust store |
-| `SendFile` | `(ssb) -> s` | Returns `NotSupported` until Phase 2 |
+| `SendFile` | `(ssb) -> s` | `(device_id, file_uri_or_path, auto_open)`; returns `transfer_id` and streams over QUIC in the background |
 | `CastWindow` | `(ss) -> s` | Returns `NotSupported` until Phase 4 |
 | `CastScreen` | `(sb) -> s` | Returns `NotSupported` until Phase 4 |
 | `StopSession` | `(s)` | Returns `NotSupported` until Phase 4 |
@@ -186,7 +202,8 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 
 - `DeviceStatusChanged(device_id, name, is_online, is_nearby)`
 - `IncomingFileReceived(from_device, local_path, mime_type, auto_opened)`
-  (declared for Phase 2, not emitted yet)
+  (emitted after a received file is saved; `auto_opened` reflects whether a
+  viewer process was actually launched)
 - `IncomingCastStarted(session_id, from_device, title, kind)`
   (declared for Phase 4, not emitted yet)
 
@@ -212,11 +229,19 @@ cargo test --workspace
 ```
 
 The end-to-end local mesh test (two in-process peers discover each other over
-mDNS, complete the QUIC/mTLS handshake and TOFU-trust each other) is ignored
-by default because it needs multicast DNS:
+mDNS, complete the QUIC/mTLS handshake, TOFU-trust each other and transfer a
+file) is ignored by default because it needs multicast DNS:
 
 ```bash
 cargo test -p bridgeway-net --test mesh -- --ignored --nocapture
+```
+
+File-transfer unit tests (zstd/raw chunk round-trip, filename sanitization,
+truncation cleanup, collision naming) run as part of `cargo test --workspace`
+and can be run alone with:
+
+```bash
+cargo test -p bridgeway-net --lib
 ```
 
 The cloud sync crate runs its own mock WebDAV test (merge, push, revocation
@@ -251,7 +276,9 @@ dbus-run-session -- bash -lc '
 5. After a few seconds, `bridgewayctl status` on each PC should list the other
    with `online=true nearby=true`. `trusted-devices.json` gains the peer on
    first contact.
-6. `bridgewayctl revoke <device_id>` removes local trust and triggers a cloud
+6. `bridgewayctl send --to "<device or hostname>" <file>` transfers the file to
+   `~/Downloads/Bridgeway/` on the peer; add `--show` to auto-open images/videos.
+7. `bridgewayctl revoke <device_id>` removes local trust and triggers a cloud
    sync when a backend is available, so other PCs receive the revocation
    tombstone on their next sync. Without cloud sync, revocation stays local.
 
@@ -266,9 +293,9 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
    `appDataFolder`, Nextcloud `/Bridgeway/trusted-devices.json`, WebDAV
    override), revocation tombstones and conflict handling. **Implemented;**
    Google Drive requires a GOA build with `google_files` enabled.
-3. **Phase 2** — Universal Clipboard (portal offers, lazy payload fetch) and
-   file/image drop with auto-open: **mpv preferred for video**, Loupe for
-   images, Totem fallback.
+3. **Phase 2** — File/image drop with auto-open (**done**: QUIC data streams,
+   zstd/raw chunks, `SendFile`, `bridgewayctl send`, mpv/Loupe/Totem auto-open)
+   and Universal Clipboard (portal offers, lazy payload fetch; next).
 4. **Phase 3** — GNOME Shell Quick Settings, edge drag/drop zones, Nautilus
    menu; niri equivalents through CLI/keybindings.
 5. **Phase 4** — Window/screen capture with ScreenCast + GStreamer encode,
@@ -278,8 +305,10 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
 
 ## Known limitations
 
-- This is a foundation, not yet an AirDrop/Handoff replacement: no clipboard,
-  file transfer, casting, or desktop UI.
+- This is a foundation, not yet an AirDrop/Handoff replacement: clipboard,
+  casting and desktop UI are still missing. File transfer has no progress/UI
+  notification yet (CLI + D-Bus signal only); auto-open requires `mpv`,
+  `loupe` or `totem` to be installed.
 - Cloud `trusted-devices.json` is a central trust cache, not an authentication
   authority. Google Drive sync depends on GOA being built with `google_files`
   (disabled by default upstream; e.g. Fedora's GOA 3.58 lacks Drive scope). In

@@ -1,6 +1,8 @@
 //! Bridgeway daemon: GOA identity + zero-touch QUIC mesh + local D-Bus API.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,8 +54,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         account_fingerprint: account.fingerprint.clone(),
         identity: identity.clone(),
         trust: trust.clone(),
+        download_dir: None,
     };
     let (mesh, event_rx) = Mesh::start(config).await?;
+    let mesh = Arc::new(mesh);
     tracing::info!(
         "mesh listening on {} (mDNS {})",
         mesh.local_addr(),
@@ -77,6 +81,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         trust,
         sync,
         sync_notify: sync_notify.clone(),
+        mesh: mesh.clone(),
     };
 
     let conn = zbus::connection::Builder::session()
@@ -175,9 +180,73 @@ fn spawn_mesh_events(
                         tracing::warn!("failed to emit DeviceStatusChanged: {err}");
                     }
                 }
+                MeshEvent::IncomingFile(file) => {
+                    let local_path = file.local_path.to_string_lossy().to_string();
+                    let auto_opened = if file.auto_open {
+                        auto_open_received(&file.local_path, &file.mime_type)
+                    } else {
+                        false
+                    };
+                    tracing::info!(
+                        "incoming file from {} saved to {} ({}, {} bytes, auto_opened={auto_opened})",
+                        file.from_device,
+                        local_path,
+                        file.mime_type,
+                        file.total_bytes
+                    );
+                    if let Err(err) = conn
+                        .emit_signal(
+                            None::<&str>,
+                            OBJECT_PATH,
+                            INTERFACE,
+                            "IncomingFileReceived",
+                            &(file.from_device, local_path, file.mime_type, auto_opened),
+                        )
+                        .await
+                    {
+                        tracing::warn!("failed to emit IncomingFileReceived: {err}");
+                    }
+                }
             }
         }
     });
+}
+
+/// Launch a viewer for a received file: mpv for video, Loupe for images,
+/// Totem as fallback. Returns whether a process was spawned.
+fn auto_open_received(path: &Path, mime_type: &str) -> bool {
+    let programs: &[&str] = if mime_type.starts_with("video/") {
+        &["mpv", "totem"]
+    } else if mime_type.starts_with("image/") {
+        &["loupe", "totem"]
+    } else {
+        return false;
+    };
+    for program in programs {
+        match Command::new(program)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                tracing::info!(
+                    "auto-opened {} with {program} (pid {})",
+                    path.display(),
+                    child.id()
+                );
+                return true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!("auto-open helper {program} not found");
+            }
+            Err(err) => {
+                tracing::warn!("failed to launch {program} for {}: {err}", path.display());
+            }
+        }
+    }
+    false
 }
 
 fn spawn_sync_loop(sync: Arc<SyncClient>, trust: Arc<Mutex<TrustStore>>, sync_notify: Arc<Notify>) {

@@ -53,7 +53,7 @@
 
 ## Wire protocol (bridgeway-proto)
 - Stream 0, bidirectional control: `Hello { device_id, beacon_token, capabilities }`, `ClipboardOffer`, `ClipboardRequest { offer_id, mime_type }`, `CastOffer { session_id, kind, title, width, height, codec }`, `CastAck { session_id, accepted }`, `InputEvent { session_id, event_type, x_norm, y_norm, button_or_key, state }`.
-- Unidirectional data streams: `FileStreamHeader { transfer_id, filename, mime_type, total_bytes, auto_open }`, `ClipboardPayloadHeader { offer_id, mime_type, total_bytes }`, `MediaStreamHeader { session_id, codec }`, followed by raw/zstd chunks or RTP/NAL packets.
+- Unidirectional data streams: `FileStreamHeader { transfer_id, filename, mime_type, total_bytes, auto_open, compression }`, `ClipboardPayloadHeader { offer_id, mime_type, total_bytes }`, `MediaStreamHeader { session_id, codec }`, followed by length-prefixed raw/zstd chunks or RTP/NAL packets.
 
 ## Planned workspace layout and stack
 - Rust crates: `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-sync`, `bridgeway-daemon`, `bridgeway-clipboard`, `bridgeway-media`, `bridgeway-viewer`. Currently contains the first six plus the `bridgewayctl` CLI binary; the others are later phases.
@@ -83,8 +83,11 @@
 - Environment: niri first, GNOME optional/basculable; no hard portal version floor yet, degrade gracefully.
 - Phase 1 scaffold is in place: GOA fingerprint, Ed25519 identity + keyring/file fallback, TOFU trust store, mDNS beacon, QUIC/mTLS mesh, `org.bridgeway.Daemon1` D-Bus API and `bridgewayctl` (`status`, `devices`, `revoke`, `sync`). The ignored local mesh integration test passes (`cargo test -p bridgeway-net --test mesh -- --ignored`).
 - Phase 1.5 cloud sync implemented in `bridgeway-sync`: Google Drive `appDataFolder` client, Nextcloud/ownCloud/WebDAV backend, `BRIDGEWAY_SYNC_URL` override, tombstones/merge rules, daemon periodic/after-change sync (`BRIDGEWAY_SYNC_INTERVAL_SECS`, default 300), `SyncAccountDevices` D-Bus method and `bridgewayctl sync`. Mock WebDAV test passes (`cargo test -p bridgeway-sync`); live override sync verified on this machine.
+- Phase 2 file/image drop implemented: QUIC unidirectional streams with `FileStreamHeader { transfer_id, filename, mime_type, total_bytes, auto_open, compression }` + 64 KiB length-prefixed chunks (`Compression::None` raw for PNG/JPEG/MP4 and other compressed formats, `Compression::Zstd` chunked zstd otherwise); receiver validates size, sanitizes filename, writes `.part` then renames to `~/Downloads/Bridgeway/` (`BRIDGEWAY_DOWNLOAD_DIR` override, collision suffix), emits `IncomingFileReceived`; daemon auto-opens video with mpv and images with Loupe, Totem fallback; `SendFile` D-Bus method + `bridgewayctl send --to <id|hostname> [--show] <file>`. Unit tests + ignored mesh file-transfer test pass.
 
 ## Remaining open questions
+- Phase 2 clipboard remains: clipboard portal requires a RemoteDesktop/InputCapture session; need file-based fallback for niri.
+- Phase 3: GNOME Shell Open-button/notification, edge drop zones and Nautilus integration.
 - Live Google Drive sync validation requires a GOA build with `google_files` enabled and Drive OAuth scope (unavailable on Fedora GOA 3.58). Offline concurrent pushes converge via merge/tombstones but there is no server-side CAS on WebDAV/Drive uploads.
 - Exact GNOME/portal versions and a strict fallback matrix once niri works.
 - Virtual monitor approach (DRM/KMS, virtio, evdi) and whether extended display stays experimental.

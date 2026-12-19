@@ -1,10 +1,11 @@
 //! Local D-Bus API (`org.bridgeway.Daemon1`) for Bridgeway.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bridgeway_identity::TrustStore;
-use bridgeway_net::PeerInfo;
+use bridgeway_net::{Mesh, PeerInfo};
 use bridgeway_sync::SyncClient;
 use tokio::sync::{Mutex, Notify, RwLock};
 use zbus::interface;
@@ -30,6 +31,7 @@ pub struct Daemon {
     pub trust: Arc<Mutex<TrustStore>>,
     pub sync: Option<Arc<SyncClient>>,
     pub sync_notify: Arc<Notify>,
+    pub mesh: Arc<Mesh>,
 }
 
 #[interface(name = "org.bridgeway.Daemon1")]
@@ -136,13 +138,36 @@ impl Daemon {
 
     async fn send_file(
         &self,
-        _device_id: String,
-        _file_uri: String,
-        _auto_open: bool,
+        device_id: String,
+        file_uri: String,
+        auto_open: bool,
     ) -> zbus::fdo::Result<String> {
-        Err(zbus::fdo::Error::NotSupported(
-            "file transfers arrive in Phase 2".to_string(),
-        ))
+        if device_id == self.device_id {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "cannot send a file to this device".to_string(),
+            ));
+        }
+        let path = resolve_file_uri(&file_uri)?;
+        let metadata = tokio::fs::metadata(&path).await.map_err(|err| {
+            zbus::fdo::Error::Failed(format!("cannot read {}: {err}", path.display()))
+        })?;
+        if !metadata.is_file() {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "not a regular file: {}",
+                path.display()
+            )));
+        }
+        let transfer_id = self
+            .mesh
+            .send_file(&device_id, &path, auto_open)
+            .await
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?;
+        tracing::info!(
+            "queued file {} -> {device_id} as transfer {transfer_id} (auto_open={auto_open}, {} bytes)",
+            path.display(),
+            metadata.len()
+        );
+        Ok(transfer_id)
     }
 
     async fn cast_window(
@@ -197,4 +222,44 @@ impl Daemon {
         title: String,
         kind: String,
     ) -> zbus::Result<()>;
+}
+
+fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(zbus::fdo::Error::InvalidArgs("empty file URI".to_string()));
+    }
+    if let Ok(url) = url::Url::parse(trimmed) {
+        if url.scheme() == "file" {
+            return url.to_file_path().map_err(|_| {
+                zbus::fdo::Error::InvalidArgs(format!("invalid file URI: {trimmed}"))
+            });
+        }
+        if trimmed.contains("://") {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "unsupported URI scheme: {}",
+                url.scheme()
+            )));
+        }
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_file_uri;
+
+    #[test]
+    fn resolves_file_uris_and_plain_paths() {
+        assert_eq!(
+            resolve_file_uri("file:///tmp/my%20file.txt").unwrap(),
+            std::path::PathBuf::from("/tmp/my file.txt")
+        );
+        assert_eq!(
+            resolve_file_uri("/tmp/plain.txt").unwrap(),
+            std::path::PathBuf::from("/tmp/plain.txt")
+        );
+        assert!(resolve_file_uri("").is_err());
+        assert!(resolve_file_uri("https://example.com/file").is_err());
+    }
 }

@@ -21,6 +21,13 @@ pub mod capabilities {
     pub const INPUT_RELAY: u64 = 1 << 4;
 }
 
+/// Target uncompressed size of a file-transfer chunk.
+pub const CHUNK_SIZE: usize = 64 * 1024;
+
+/// Upper bound for a single encoded chunk length prefix (larger than
+/// [`CHUNK_SIZE`] to leave room for zstd framing).
+pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+
 /// Messages exchanged on the bidirectional control stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Frame {
@@ -86,6 +93,16 @@ pub enum InputEventType {
     Key,
 }
 
+/// Compression applied to the payload chunks of a file transfer stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Compression {
+    /// Payload chunks are written as-is (already-compressed formats).
+    #[default]
+    None,
+    /// Each payload chunk is independently zstd-compressed.
+    Zstd,
+}
+
 /// Header preceding a file transfer data stream (Phase 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStreamHeader {
@@ -94,6 +111,7 @@ pub struct FileStreamHeader {
     pub mime_type: String,
     pub total_bytes: u64,
     pub auto_open: bool,
+    pub compression: Compression,
 }
 
 /// Header preceding a clipboard payload data stream (Phase 2).
@@ -145,6 +163,56 @@ where
     Ok(())
 }
 
+/// Write one file-transfer payload chunk with a little-endian `u32` length
+/// prefix.
+pub async fn write_chunk<W>(writer: &mut W, chunk: &[u8]) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    if chunk.len() > MAX_CHUNK_BYTES {
+        return Err(ProtocolError::FrameTooLarge(chunk.len()));
+    }
+    let len = u32::try_from(chunk.len()).map_err(|_| ProtocolError::FrameTooLarge(chunk.len()))?;
+    writer.write_all(&len.to_le_bytes()).await?;
+    writer.write_all(chunk).await?;
+    Ok(())
+}
+
+/// Read one payload chunk. Returns `Ok(None)` on a clean end of stream.
+pub async fn read_chunk<R>(reader: &mut R) -> Result<Option<Vec<u8>>, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut len_buf = [0u8; 4];
+    let mut filled = 0;
+    while filled < len_buf.len() {
+        let n = reader.read(&mut len_buf[filled..]).await?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(None);
+            }
+            return Err(ProtocolError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated chunk length",
+            )));
+        }
+        filled += n;
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    if len > MAX_CHUNK_BYTES {
+        return Err(ProtocolError::FrameTooLarge(len));
+    }
+    let mut chunk = vec![0u8; len];
+    reader.read_exact(&mut chunk).await?;
+    Ok(Some(chunk))
+}
+
 /// Read a length prefix and deserialize one frame.
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, ProtocolError>
 where
@@ -192,6 +260,33 @@ mod tests {
             .await
             .unwrap();
         let result: Result<Frame, _> = read_frame(&mut b).await;
+        assert!(matches!(result, Err(ProtocolError::FrameTooLarge(_))));
+    }
+
+    #[tokio::test]
+    async fn chunks_round_trip_and_detect_eof() {
+        let (mut a, mut b) = duplex(4096);
+        write_chunk(&mut a, b"hello").await.unwrap();
+        write_chunk(&mut a, b"world").await.unwrap();
+        a.shutdown().await.unwrap();
+        assert_eq!(
+            read_chunk(&mut b).await.unwrap().as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(
+            read_chunk(&mut b).await.unwrap().as_deref(),
+            Some(&b"world"[..])
+        );
+        assert!(read_chunk(&mut b).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_chunk() {
+        let (mut a, mut b) = duplex(64);
+        a.write_all(&((MAX_CHUNK_BYTES as u32) + 1).to_le_bytes())
+            .await
+            .unwrap();
+        let result = read_chunk(&mut b).await;
         assert!(matches!(result, Err(ProtocolError::FrameTooLarge(_))));
     }
 }
