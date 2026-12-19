@@ -19,8 +19,8 @@ const VALID_EDGES: [&str; 5] = ["left", "right", "top", "bottom", "none"];
 /// Snapshot of the Universal Clipboard state exposed over D-Bus.
 #[derive(Debug, Clone)]
 pub struct ClipboardStatus {
-    /// Active backend (`starting`, `wl-clipboard`, `portal`, `file-store`,
-    /// `unavailable`).
+    /// Active backend (`starting`, `xclip`, `wl-clipboard`, `portal`,
+    /// `file-store`, `unavailable`).
     pub backend: String,
     /// Last local clipboard offer published to peers.
     pub local_offer: String,

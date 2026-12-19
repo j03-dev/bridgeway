@@ -1,6 +1,6 @@
 //! Local clipboard integration for Bridgeway's Universal Clipboard.
 //!
-//! Three backends are provided:
+//! Four backends are provided:
 //!
 //! - **Portal** (`org.freedesktop.portal.Clipboard` on a RemoteDesktop session):
 //!   the native GNOME path. It follows the lazy model from the spec: an
@@ -9,6 +9,9 @@
 //!   peer when a local app actually pastes (`SelectionTransfer` →
 //!   `SelectionWrite` → `SelectionWriteDone`). Local changes arrive via
 //!   `SelectionOwnerChanged` and are read with `SelectionRead`.
+//! - **xclip** (`xclip` over X11/XWayland): preferred when `DISPLAY` is set.
+//!   It avoids the transient `xdg_toplevel` window that `wl-paste` creates on
+//!   GNOME (which shows up as a blinking `wl-clipboard` app in the dock).
 //! - **wl-clipboard** (`wl-paste`/`wl-copy`): works on niri and GNOME Wayland
 //!   without a portal permission dialog. Local changes are watched with
 //!   `wl-paste --watch` when the compositor supports `data-control` (niri),
@@ -18,8 +21,9 @@
 //!   `BRIDGEWAY_CLIPBOARD_DIR`) and watched for changes. Useful for headless
 //!   tests and minimal niri setups.
 //!
-//! Backend selection: `BRIDGEWAY_CLIPBOARD_BACKEND=auto|wl|portal|file`
-//! (default `auto`: wl-clipboard if available, then portal, then file store).
+//! Backend selection: `BRIDGEWAY_CLIPBOARD_BACKEND=auto|xclip|wl|portal|file`
+//! (default `auto`: xclip if `DISPLAY` is set, then wl-clipboard, then portal,
+//! then file store).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,6 +36,7 @@ use tokio::sync::mpsc;
 mod file;
 mod portal;
 mod wl;
+mod x11;
 
 pub use file::resolve_clipboard_dir;
 
@@ -178,6 +183,7 @@ pub fn preferred_mime(mimes: &[String]) -> Option<String> {
 pub enum ClipboardBackendKind {
     #[default]
     Auto,
+    X11,
     WlClipboard,
     Portal,
     File,
@@ -186,6 +192,7 @@ pub enum ClipboardBackendKind {
 impl ClipboardBackendKind {
     pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
+            "xclip" | "x11" => Self::X11,
             "wl" | "wl-clipboard" | "clipboard" => Self::WlClipboard,
             "portal" => Self::Portal,
             "file" | "file-store" => Self::File,
@@ -222,6 +229,7 @@ impl ClipboardConfig {
 /// Which backend is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardKind {
+    X11,
     WlClipboard,
     Portal,
     File,
@@ -230,6 +238,7 @@ pub enum ClipboardKind {
 impl std::fmt::Display for ClipboardKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::X11 => f.write_str("xclip"),
             Self::WlClipboard => f.write_str("wl-clipboard"),
             Self::Portal => f.write_str("portal"),
             Self::File => f.write_str("file-store"),
@@ -238,6 +247,7 @@ impl std::fmt::Display for ClipboardKind {
 }
 
 enum Backend {
+    X11(x11::X11Backend),
     Wl(wl::WlBackend),
     Portal(Arc<portal::PortalBackend>),
     File(file::FileBackend),
@@ -257,6 +267,7 @@ impl Clipboard {
         let (tx, rx) = mpsc::channel(32);
         let backend = match config.backend {
             ClipboardBackendKind::Auto => Self::start_auto(tx, config.file_dir).await?,
+            ClipboardBackendKind::X11 => x11::start(tx).await?,
             ClipboardBackendKind::WlClipboard => wl::start(tx).await?,
             ClipboardBackendKind::Portal => {
                 Backend::Portal(portal::PortalBackend::start(tx).await?)
@@ -273,12 +284,21 @@ impl Clipboard {
         ))
     }
 
-    /// Auto selection: wl-clipboard, then the portal, then the file store.
-    /// Each failure is logged so a degraded session stays explainable.
+    /// Auto selection: xclip (via XWayland), then wl-clipboard, then the
+    /// portal, then the file store. Each failure is logged so a degraded
+    /// session stays explainable.
     async fn start_auto(
         tx: mpsc::Sender<ClipboardEvent>,
         file_dir: Option<PathBuf>,
     ) -> Result<Backend, ClipboardError> {
+        if x11::available().await {
+            match x11::start(tx.clone()).await {
+                Ok(backend) => return Ok(backend),
+                Err(err) => tracing::warn!("xclip clipboard backend failed: {err}"),
+            }
+        } else {
+            tracing::debug!("xclip not available; trying wl-clipboard");
+        }
         if wl::available().await {
             match wl::start(tx.clone()).await {
                 Ok(backend) => return Ok(backend),
@@ -298,6 +318,7 @@ impl Clipboard {
 
     pub fn kind(&self) -> ClipboardKind {
         match self.inner.as_ref() {
+            Backend::X11(_) => ClipboardKind::X11,
             Backend::Wl(_) => ClipboardKind::WlClipboard,
             Backend::Portal(_) => ClipboardKind::Portal,
             Backend::File(_) => ClipboardKind::File,
@@ -320,6 +341,7 @@ impl Clipboard {
             )));
         }
         match self.inner.as_ref() {
+            Backend::X11(backend) => backend.write_local(mime_type, data).await,
             Backend::Wl(backend) => backend.write_local(mime_type, data).await,
             Backend::Portal(_) => Err(ClipboardError::Unsupported(
                 "portal clipboard writes are served via claim_remote_offer + complete_transfer"
@@ -398,6 +420,38 @@ mod tests {
         assert_eq!(
             snapshot.primary_sha256().unwrap(),
             sha256_hex(b"hello").to_string()
+        );
+    }
+
+    #[test]
+    fn parses_backend_override_names() {
+        assert_eq!(
+            ClipboardBackendKind::parse("xclip"),
+            ClipboardBackendKind::X11
+        );
+        assert_eq!(
+            ClipboardBackendKind::parse("x11"),
+            ClipboardBackendKind::X11
+        );
+        assert_eq!(
+            ClipboardBackendKind::parse("wl"),
+            ClipboardBackendKind::WlClipboard
+        );
+        assert_eq!(
+            ClipboardBackendKind::parse("portal"),
+            ClipboardBackendKind::Portal
+        );
+        assert_eq!(
+            ClipboardBackendKind::parse("file"),
+            ClipboardBackendKind::File
+        );
+        assert_eq!(
+            ClipboardBackendKind::parse("auto"),
+            ClipboardBackendKind::Auto
+        );
+        assert_eq!(
+            ClipboardBackendKind::parse("bogus"),
+            ClipboardBackendKind::Auto
         );
     }
 

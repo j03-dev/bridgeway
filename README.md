@@ -90,11 +90,15 @@ Casting and desktop UI are not implemented yet. See [Roadmap](#roadmap).
   `--show`/`auto_open=true`, video opens with **mpv** and images with
   **Loupe**, falling back to **Totem** when the preferred viewer is missing.
 - **Universal Clipboard**: the daemon watches the local clipboard through one
-  of three backends (`BRIDGEWAY_CLIPBOARD_BACKEND=auto|wl|portal|file`):
-  - **wl-clipboard** (`wl-paste`/`wl-copy`, default when present): works on
-    niri and GNOME Wayland without a portal dialog. It uses `wl-paste --watch`
-    when the compositor supports the data-control protocol (niri) and falls
-    back to polling otherwise (GNOME/Mutter).
+  of four backends (`BRIDGEWAY_CLIPBOARD_BACKEND=auto|xclip|wl|portal|file`):
+  - **xclip** (`xclip` over X11/XWayland, preferred when `DISPLAY` is set):
+    avoids the transient 1×1 `xdg_toplevel` window that `wl-paste` creates on
+    GNOME, which otherwise shows up as a blinking `wl-clipboard` app in the
+    dock. Polls every 750 ms via `xclip -target TARGETS`.
+  - **wl-clipboard** (`wl-paste`/`wl-copy`, fallback when `DISPLAY`/`xclip`
+    is unavailable): works on niri and GNOME Wayland without a portal dialog.
+    It uses `wl-paste --watch` when the compositor supports the data-control
+    protocol (niri) and falls back to polling otherwise (GNOME/Mutter).
   - **portal** (`org.freedesktop.portal.Clipboard` on a RemoteDesktop
     session): lazy model. A remote offer is claimed locally with
     `SetSelection`; the payload is requested from the peer only when a local
@@ -130,9 +134,10 @@ Casting and desktop UI are not implemented yet. See [Roadmap](#roadmap).
 - Rust 1.85+ (edition 2024; tested with Rust 1.100).
 - For real accounts: GNOME Online Accounts (`goa-daemon`) with an active
   account. Without GOA, the development fallback below can be used.
-- For clipboard sync: a Wayland session with `wl-clipboard`
-  (`wl-copy`/`wl-paste`), or a desktop portal exposing Clipboard/RemoteDesktop
-  (GNOME). Without either, the file-store fallback is used and logged.
+- For clipboard sync: `xclip` on X11/XWayland (`DISPLAY` set), or a Wayland
+  session with `wl-clipboard` (`wl-copy`/`wl-paste`), or a desktop portal
+  exposing Clipboard/RemoteDesktop (GNOME). Without any of these, the
+  file-store fallback is used and logged.
 - LAN multicast DNS should be reachable; for a two-PC test, allow inbound UDP
   on the daemon's advertised port (and mDNS UDP 5353) through the firewall.
 
@@ -174,10 +179,12 @@ Use the **same** `BRIDGEWAY_DEV_ACCOUNT_FINGERPRINT` on every PC you want to
 test together. This fallback is for development only and is not production
 authentication.
 
-Clipboard backend selection is automatic (`wl`, then portal, then file) and
-can be forced for debugging:
+Clipboard backend selection is automatic (`xclip` when `DISPLAY` and `xclip`
+are available, then `wl`, then portal, then file) and can be forced for
+debugging:
 
 ```bash
+BRIDGEWAY_CLIPBOARD_BACKEND=xclip ./target/release/bridgewayd
 BRIDGEWAY_CLIPBOARD_BACKEND=wl ./target/release/bridgewayd
 BRIDGEWAY_CLIPBOARD_BACKEND=portal ./target/release/bridgewayd
 BRIDGEWAY_CLIPBOARD_BACKEND=file BRIDGEWAY_CLIPBOARD_DIR=/tmp/bw-clip ./target/release/bridgewayd
@@ -262,7 +269,7 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `bridgeway-identity` | Ed25519 identity, key storage, beacon HMAC, TOFU trust store |
 | `bridgeway-net` | mDNS discovery and QUIC/mTLS mesh |
 | `bridgeway-sync` | Cloud `trusted-devices.json` sync (Google Drive, WebDAV/Nextcloud) and merge rules |
-| `bridgeway-clipboard` | Local clipboard backends: portal (lazy), `wl-clipboard` and file store |
+| `bridgeway-clipboard` | Local clipboard backends: portal (lazy), `xclip`, `wl-clipboard` and file store |
 | `bridgeway-daemon` | `bridgewayd` daemon, clipboard coordinator, D-Bus interface and `bridgewayctl` CLI |
 
 Planned crates for later phases: `bridgeway-media`, `bridgeway-viewer`, plus
@@ -350,7 +357,7 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
    (**done**: QUIC data streams, zstd/raw chunks, `SendFile`, `bridgewayctl
    send`, mpv/Loupe/Totem auto-open; clipboard offers/requests/payload streams,
    portal lazy `SetSelection`/`SelectionTransfer`/`SelectionRead`/
-   `SelectionWrite`, `wl-clipboard` and file-store fallbacks).
+   `SelectionWrite`, `xclip`, `wl-clipboard` and file-store fallbacks).
 4. **Phase 3** — GNOME Shell Quick Settings, edge drag/drop zones, Nautilus
    menu; niri equivalents through CLI/keybindings.
 5. **Phase 4** — Window/screen capture with ScreenCast + GStreamer encode,
@@ -370,7 +377,10 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
   non-portal receivers (it fetches the primary MIME type on offer and applies
   it with `wl-copy`, so secondary HTML/image types are fetched lazily only by
   portal receivers), and `wl-paste --watch` falls back to 750 ms polling on
-  compositors without the data-control protocol (GNOME/Mutter).
+  compositors without the data-control protocol (GNOME/Mutter). On GNOME,
+  `wl-paste`/`wl-copy` create a transient 1×1 `xdg_toplevel` window that
+  appears as a blinking `wl-clipboard` dock icon; auto selection therefore
+  prefers `xclip` via XWayland when `DISPLAY` is set.
 - Cloud `trusted-devices.json` is a central trust cache, not an authentication
   authority. Google Drive sync depends on GOA being built with `google_files`
   (disabled by default upstream; e.g. Fedora's GOA 3.58 lacks Drive scope). In
