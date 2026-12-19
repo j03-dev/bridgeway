@@ -23,7 +23,7 @@
 - Quick Settings panel, glowing edge zones and drag/drop are GNOME-Shell-specific (Phase 3). On niri, use D-Bus + CLI status and keyboard/file-manager actions instead.
 
 ## Identity and trust
-- Read accounts over session D-Bus: `org.gnome.OnlineAccounts`, `GetManagedObjects()` on `/org/gnome/OnlineAccounts/Accounts`.
+- Read accounts over session D-Bus: `org.gnome.OnlineAccounts`, `GetManagedObjects()` on the ObjectManager root `/org/gnome/OnlineAccounts` (not `/Accounts`; the latter only contains account child objects).
 - Select active primary account: `AttentionNeeded == false`, prioritize `google`, `nextcloud`, `ms_graph`.
 - Fingerprint: `SHA256("bridgeway-v1:" + provider_type + ":" + identity)`, where `identity` is the immutable provider user ID.
 - Generate a self-signed Ed25519 X.509 cert on first start (`rcgen`); store private key in GNOME Keyring via `oo7`/`org.freedesktop.secrets`, with the restricted-file fallback described above.

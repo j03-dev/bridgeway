@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant};
 
 const GOA_SERVICE: &str = "org.gnome.OnlineAccounts";
-const GOA_ACCOUNTS_PATH: &str = "/org/gnome/OnlineAccounts/Accounts";
+const GOA_ACCOUNTS_PATH: &str = "/org/gnome/OnlineAccounts";
 const OBJECT_MANAGER_IFACE: &str = "org.freedesktop.DBus.ObjectManager";
 const ACCOUNT_IFACE: &str = "org.gnome.OnlineAccounts.Account";
 const OAUTH2_IFACE: &str = "org.gnome.OnlineAccounts.OAuth2Based";

@@ -204,9 +204,22 @@ pub fn stable_device_id(hostname: &str) -> String {
 }
 
 fn hostname() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
-        .unwrap_or_else(|_| "unknown".to_string())
+    // `HOSTNAME` is a shell variable, not always exported, and `/etc/hostname`
+    // can be empty. Try the usual sources in order and ignore blank values.
+    first_non_empty([
+        std::env::var("HOSTNAME").ok(),
+        std::fs::read_to_string("/etc/hostname").ok(),
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok(),
+    ])
+    .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn first_non_empty(values: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    values
+        .into_iter()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
 }
 
 /// Current unix minute used as the beacon rotation counter.
@@ -342,6 +355,19 @@ mod tests {
     fn device_id_is_stable() {
         assert_eq!(stable_device_id("laptop-a"), stable_device_id("laptop-a"));
         assert_eq!(stable_device_id("laptop-a").len(), 16);
+    }
+
+    #[test]
+    fn hostname_skips_blank_sources() {
+        assert_eq!(
+            first_non_empty([
+                None,
+                Some("\n".to_string()),
+                Some(" laptop-a \n".to_string())
+            ]),
+            Some("laptop-a".to_string())
+        );
+        assert_eq!(first_non_empty([None, Some("  ".to_string())]), None);
     }
 
     #[test]
