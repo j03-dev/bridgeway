@@ -46,8 +46,7 @@ impl WindowOffer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ViewerMessage {
-    Accept,
-    Reject,
+    Ready,
     Stop,
     Ended,
     Input {
@@ -62,6 +61,57 @@ pub enum ViewerMessage {
 #[cfg(any(feature = "gtk-ui", test))]
 fn gtk_application_arguments(arguments: impl IntoIterator<Item = String>) -> Vec<String> {
     arguments.into_iter().take(1).collect()
+}
+
+#[cfg(any(feature = "gtk-ui", test))]
+fn fitted_window_size(
+    source_width: u32,
+    source_height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> (u32, u32) {
+    let scale = (f64::from(max_width) / f64::from(source_width))
+        .min(f64::from(max_height) / f64::from(source_height))
+        .min(1.0);
+    (
+        (f64::from(source_width) * scale).round().max(1.0) as u32,
+        (f64::from(source_height) * scale).round().max(1.0) as u32,
+    )
+}
+
+#[cfg(any(feature = "gtk-ui", test))]
+fn normalize_pointer(
+    x: f64,
+    y: f64,
+    widget_width: f64,
+    widget_height: f64,
+    frame_width: u32,
+    frame_height: u32,
+) -> Option<(f32, f32)> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !widget_width.is_finite()
+        || !widget_height.is_finite()
+        || widget_width <= 0.0
+        || widget_height <= 0.0
+        || frame_width == 0
+        || frame_height == 0
+    {
+        return None;
+    }
+    let scale =
+        (widget_width / f64::from(frame_width)).min(widget_height / f64::from(frame_height));
+    let image_width = f64::from(frame_width) * scale;
+    let image_height = f64::from(frame_height) * scale;
+    let left = (widget_width - image_width) / 2.0;
+    let top = (widget_height - image_height) / 2.0;
+    if x < left || y < top || x >= left + image_width || y >= top + image_height {
+        return None;
+    }
+    Some((
+        ((x - left) / image_width) as f32,
+        ((y - top) / image_height) as f32,
+    ))
 }
 
 #[cfg(any(feature = "gtk-ui", test))]
@@ -91,16 +141,9 @@ fn decoder_pipeline_arguments(decoder: &str, dimensions: &str) -> Vec<String> {
     .collect()
 }
 
-#[cfg(any(feature = "gtk-ui", test))]
-fn short_device_id(device_id: &str) -> String {
-    device_id.chars().take(8).collect()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerState {
-    AwaitingDecision,
     Playing,
-    Rejected,
     Closed,
     StreamEnded,
 }
@@ -123,7 +166,7 @@ impl ViewerSession {
     pub fn new(offer: WindowOffer) -> Self {
         Self {
             offer,
-            state: ViewerState::AwaitingDecision,
+            state: ViewerState::Playing,
         }
     }
 
@@ -135,17 +178,8 @@ impl ViewerSession {
         self.state
     }
 
-    pub fn accept(&mut self) -> Result<(), ViewerError> {
-        self.transition(ViewerState::AwaitingDecision, ViewerState::Playing)
-    }
-
-    pub fn reject(&mut self) -> Result<(), ViewerError> {
-        self.transition(ViewerState::AwaitingDecision, ViewerState::Rejected)
-    }
-
     pub fn close(&mut self) -> Result<(), ViewerError> {
         match self.state {
-            ViewerState::AwaitingDecision => self.state = ViewerState::Rejected,
             ViewerState::Playing | ViewerState::StreamEnded => self.state = ViewerState::Closed,
             state => return Err(ViewerError::InvalidTransition(state)),
         }
@@ -153,14 +187,10 @@ impl ViewerSession {
     }
 
     pub fn stream_ended(&mut self) -> Result<(), ViewerError> {
-        self.transition(ViewerState::Playing, ViewerState::StreamEnded)
-    }
-
-    fn transition(&mut self, expected: ViewerState, next: ViewerState) -> Result<(), ViewerError> {
-        if self.state != expected {
+        if self.state != ViewerState::Playing {
             return Err(ViewerError::InvalidTransition(self.state));
         }
-        self.state = next;
+        self.state = ViewerState::StreamEnded;
         Ok(())
     }
 }
@@ -187,15 +217,23 @@ pub mod gtk_ui {
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or_else(|| "window dimensions overflow the decoded frame size".to_string())?;
         let (frame_tx, frame_rx) = mpsc::sync_channel(1);
-        let frame_tx = Rc::new(RefCell::new(Some(frame_tx)));
         let decoder_child = Rc::new(RefCell::new(None));
         let frame_thread = Rc::new(RefCell::new(None));
         let decoder_child_for_cleanup = decoder_child.clone();
         let frame_thread_for_cleanup = frame_thread.clone();
+        let decoder = choose_decoder()?;
+        let (child, stdout) = start_decoder(&offer, decoder)?;
+        *decoder_child.borrow_mut() = Some(child);
+        *frame_thread.borrow_mut() = Some(std::thread::spawn(move || {
+            read_frames(stdout, frame_size, frame_tx)
+        }));
 
         let app = gtk4::Application::builder()
             .application_id("org.bridgeway.Viewer")
             .build();
+        let (max_width, max_height) = maximum_viewer_size();
+        let (viewer_width, viewer_height) =
+            crate::fitted_window_size(offer.width, offer.height, max_width, max_height);
         let activation_offer = offer.clone();
         let frame_rx = Rc::new(RefCell::new(frame_rx));
         app.connect_activate(move |app| {
@@ -203,115 +241,31 @@ pub mod gtk_ui {
                 .application(app)
                 .title(&activation_offer.title)
                 .decorated(false)
-                .default_width(activation_offer.width.min(1280) as i32)
-                .default_height(activation_offer.height.min(900) as i32)
+                .default_width(viewer_width as i32)
+                .default_height(viewer_height as i32)
                 .build();
-            let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-            let prompt = gtk4::Label::new(Some(&format!(
-                "Incoming cast to this PC from PC {}: “{}” ({}×{}). Accept?",
-                crate::short_device_id(&activation_offer.from_device),
-                activation_offer.title,
-                activation_offer.width,
-                activation_offer.height
-            )));
             let picture = gtk4::Picture::new();
             picture.set_keep_aspect_ratio(true);
             picture.set_focusable(true);
             picture.set_hexpand(true);
             picture.set_vexpand(true);
-            picture.set_visible(false);
-            let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            let accept = gtk4::Button::with_label("Accept");
-            let reject = gtk4::Button::with_label("Decline");
-            actions.append(&accept);
-            actions.append(&reject);
-            content.append(&prompt);
-            content.append(&picture);
-            content.append(&actions);
-            window.set_child(Some(&content));
+            window.set_child(Some(&picture));
 
-            let accepted = Rc::new(Cell::new(false));
             let terminal_sent = Rc::new(Cell::new(false));
-            let title_for_accept = activation_offer.title.clone();
-            let offer_for_accept = activation_offer.clone();
-            let accepted_for_button = accepted.clone();
-            let frame_tx_for_accept = frame_tx.clone();
-            let decoder_child_for_accept = decoder_child.clone();
-            let frame_thread_for_accept = frame_thread.clone();
-            let prompt_for_startup = prompt.clone();
-            let picture_for_button = picture.clone();
-            let actions_for_button = actions.clone();
-            let prompt_for_button = prompt.clone();
-            accept.connect_clicked(move |_| {
-                if accepted_for_button.get() {
-                    return;
-                }
-                let decoder = match choose_decoder() {
-                    Ok(decoder) => decoder,
-                    Err(err) => {
-                        prompt_for_startup
-                            .set_label(&format!("Cannot start video playback: {err}"));
-                        return;
-                    }
-                };
-                let (child, stdout) = match start_decoder(&offer_for_accept, decoder) {
-                    Ok(process) => process,
-                    Err(err) => {
-                        prompt_for_startup
-                            .set_label(&format!("Cannot start video playback: {err}"));
-                        return;
-                    }
-                };
-                let Some(frame_tx) = frame_tx_for_accept.borrow_mut().take() else {
-                    prompt_for_startup.set_label("Video playback could not be initialized.");
-                    let mut child = child;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                };
-                *decoder_child_for_accept.borrow_mut() = Some(child);
-                *frame_thread_for_accept.borrow_mut() = Some(std::thread::spawn(move || {
-                    read_frames(stdout, frame_size, frame_tx)
-                }));
-                accepted_for_button.set(true);
-                emit_message(&ViewerMessage::Accept);
-                picture_for_button.set_visible(true);
-                actions_for_button.set_visible(false);
-                prompt_for_button.set_label(&title_for_accept);
-                picture_for_button.grab_focus();
-            });
-            let app_for_reject = app.clone();
-            let terminal_for_reject = terminal_sent.clone();
-            reject.connect_clicked(move |_| {
-                if !terminal_for_reject.replace(true) {
-                    emit_message(&ViewerMessage::Reject);
-                }
-                app_for_reject.quit();
-            });
-
-            let accepted_for_close = accepted.clone();
             let terminal_for_close = terminal_sent.clone();
             window.connect_close_request(move |_| {
                 if !terminal_for_close.replace(true) {
-                    emit_message(if accepted_for_close.get() {
-                        &ViewerMessage::Stop
-                    } else {
-                        &ViewerMessage::Reject
-                    });
+                    emit_message(&ViewerMessage::Stop);
                 }
                 gtk4::glib::Propagation::Proceed
             });
 
             let last_pointer = Rc::new(Cell::new((0.5_f32, 0.5_f32)));
-            let motion_accepted = accepted.clone();
             let motion_pointer = last_pointer.clone();
             let motion_offer = activation_offer.clone();
             let motion_picture = picture.clone();
             let motion = gtk4::EventControllerMotion::new();
             motion.connect_motion(move |_controller, x, y| {
-                if !motion_accepted.get() {
-                    return;
-                }
                 let Some((x_norm, y_norm)) = normalized_pointer(
                     &motion_picture,
                     x,
@@ -332,15 +286,11 @@ pub mod gtk_ui {
             });
             picture.add_controller(motion);
 
-            let click_accepted = accepted.clone();
             let click_pointer = last_pointer.clone();
             let click_offer = activation_offer.clone();
             let click_picture = picture.clone();
             let click = gtk4::GestureClick::new();
             click.connect_pressed(move |gesture, _presses, x, y| {
-                if !click_accepted.get() {
-                    return;
-                }
                 let Some(button) = linux_button_code(gesture.current_button()) else {
                     return;
                 };
@@ -358,14 +308,10 @@ pub mod gtk_ui {
                     state: 1,
                 });
             });
-            let release_accepted = accepted.clone();
             let release_pointer = last_pointer.clone();
             let release_offer = activation_offer.clone();
             let release_picture = picture.clone();
             click.connect_released(move |gesture, _presses, x, y| {
-                if !release_accepted.get() {
-                    return;
-                }
                 let Some(button) = linux_button_code(gesture.current_button()) else {
                     return;
                 };
@@ -389,51 +335,35 @@ pub mod gtk_ui {
             });
             picture.add_controller(click);
 
-            let scroll_accepted = accepted.clone();
             let scroll_pointer = last_pointer.clone();
             let scroll =
                 gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
             scroll.connect_scroll(move |_controller, dx, dy| {
-                if scroll_accepted.get() {
-                    let (x_norm, y_norm) = scroll_pointer.get();
-                    for (delta, axis) in [(dy, 0_u8), (dx, 1_u8)] {
-                        if delta.abs() < f64::EPSILON {
-                            continue;
-                        }
-                        let steps = if delta.round() == 0.0 {
-                            delta.signum() as i32
-                        } else {
-                            delta.round() as i32
-                        };
-                        emit_message(&ViewerMessage::Input {
-                            event_type: InputEventType::Scroll,
-                            x_norm,
-                            y_norm,
-                            button_or_key: steps as u32,
-                            state: axis,
-                        });
+                let (x_norm, y_norm) = scroll_pointer.get();
+                for (delta, axis) in [(dy, 0_u8), (dx, 1_u8)] {
+                    if delta.abs() < f64::EPSILON {
+                        continue;
                     }
+                    let steps = if delta.round() == 0.0 {
+                        delta.signum() as i32
+                    } else {
+                        delta.round() as i32
+                    };
+                    emit_message(&ViewerMessage::Input {
+                        event_type: InputEventType::Scroll,
+                        x_norm,
+                        y_norm,
+                        button_or_key: steps as u32,
+                        state: axis,
+                    });
                 }
                 gtk4::glib::Propagation::Stop
             });
             picture.add_controller(scroll);
 
-            let key_accepted = accepted.clone();
             let key_pointer = last_pointer.clone();
-            let key_terminal = terminal_sent.clone();
-            let app_for_key = app.clone();
             let keys = gtk4::EventControllerKey::new();
             keys.connect_key_pressed(move |_controller, keyval, _keycode, _modifiers| {
-                if !key_accepted.get() {
-                    return gtk4::glib::Propagation::Proceed;
-                }
-                if keyval == gtk4::gdk::Key::Escape {
-                    if !key_terminal.replace(true) {
-                        emit_message(&ViewerMessage::Stop);
-                    }
-                    app_for_key.quit();
-                    return gtk4::glib::Propagation::Stop;
-                }
                 let (x_norm, y_norm) = key_pointer.get();
                 let keysym: u32 = keyval.into_glib();
                 emit_message(&ViewerMessage::Input {
@@ -445,12 +375,8 @@ pub mod gtk_ui {
                 });
                 gtk4::glib::Propagation::Stop
             });
-            let key_accepted = accepted.clone();
             let key_pointer = last_pointer.clone();
             keys.connect_key_released(move |_controller, keyval, _keycode, _modifiers| {
-                if !key_accepted.get() || keyval == gtk4::gdk::Key::Escape {
-                    return;
-                }
                 let (x_norm, y_norm) = key_pointer.get();
                 let keysym: u32 = keyval.into_glib();
                 emit_message(&ViewerMessage::Input {
@@ -464,9 +390,7 @@ pub mod gtk_ui {
             picture.add_controller(keys);
 
             let picture_for_frames = picture.clone();
-            let prompt_for_frames = prompt.clone();
             let frame_rx = frame_rx.clone();
-            let accepted_for_frames = accepted.clone();
             let terminal_for_frames = terminal_sent.clone();
             let app_for_frames = app.clone();
             let frame_width = activation_offer.width as i32;
@@ -497,8 +421,7 @@ pub mod gtk_ui {
                     );
                     picture_for_frames.set_paintable(Some(&texture));
                 }
-                if stream_ended && accepted_for_frames.get() && !terminal_for_frames.replace(true) {
-                    prompt_for_frames.set_label("The cast stream ended.");
+                if stream_ended && !terminal_for_frames.replace(true) {
                     emit_message(&ViewerMessage::Ended);
                     app_for_frames.quit();
                     return gtk4::glib::ControlFlow::Break;
@@ -506,6 +429,8 @@ pub mod gtk_ui {
                 gtk4::glib::ControlFlow::Continue
             });
             window.present();
+            picture.grab_focus();
+            emit_message(&ViewerMessage::Ready);
         });
         let gtk_arguments = crate::gtk_application_arguments(std::env::args());
         let gtk_arguments: Vec<&str> = gtk_arguments.iter().map(String::as_str).collect();
@@ -536,6 +461,24 @@ pub mod gtk_ui {
         } else {
             Err("GStreamer has no H.264 decoder (avdec_h264 or openh264dec)".to_string())
         }
+    }
+
+    fn maximum_viewer_size() -> (u32, u32) {
+        let Some(display) = gtk4::gdk::Display::default() else {
+            return (1280, 900);
+        };
+        let monitors = display.monitors();
+        let Some(monitor) = monitors
+            .item(0)
+            .and_then(|item| item.downcast::<gtk4::gdk::Monitor>().ok())
+        else {
+            return (1280, 900);
+        };
+        let geometry = monitor.geometry();
+        (
+            u32::try_from(geometry.width()).unwrap_or(1280).max(1),
+            u32::try_from(geometry.height()).unwrap_or(900).max(1),
+        )
     }
 
     fn plugin_available(name: &str) -> bool {
@@ -586,24 +529,14 @@ pub mod gtk_ui {
         frame_width: u32,
         frame_height: u32,
     ) -> Option<(f32, f32)> {
-        let widget_width = f64::from(picture.width());
-        let widget_height = f64::from(picture.height());
-        if widget_width <= 0.0 || widget_height <= 0.0 {
-            return None;
-        }
-        let scale =
-            (widget_width / f64::from(frame_width)).min(widget_height / f64::from(frame_height));
-        let drawn_width = f64::from(frame_width) * scale;
-        let drawn_height = f64::from(frame_height) * scale;
-        let left = (widget_width - drawn_width) / 2.0;
-        let top = (widget_height - drawn_height) / 2.0;
-        if x < left || y < top || x >= left + drawn_width || y >= top + drawn_height {
-            return None;
-        }
-        Some((
-            ((x - left) / drawn_width) as f32,
-            ((y - top) / drawn_height) as f32,
-        ))
+        crate::normalize_pointer(
+            x,
+            y,
+            f64::from(picture.width()),
+            f64::from(picture.height()),
+            frame_width,
+            frame_height,
+        )
     }
 
     fn linux_button_code(button: u32) -> Option<u32> {
@@ -632,7 +565,7 @@ mod tests {
 
     use super::{
         ViewerMessage, ViewerSession, ViewerState, WindowOffer, decoder_pipeline_arguments,
-        gtk_application_arguments, short_device_id,
+        fitted_window_size, gtk_application_arguments, normalize_pointer,
     };
 
     fn offer() -> WindowOffer {
@@ -644,6 +577,27 @@ mod tests {
             1080,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn normalized_pointer_maps_through_a_letterboxed_image() {
+        assert_eq!(
+            normalize_pointer(500.0, 500.0, 1000.0, 1000.0, 1920, 1080),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(
+            normalize_pointer(500.0, 100.0, 1000.0, 1000.0, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            normalize_pointer(500.0, 218.75, 1000.0, 1000.0, 1920, 1080),
+            Some((0.5, 0.0))
+        );
+        assert_eq!(normalize_pointer(50.0, 250.0, 1000.0, 500.0, 4, 3), None);
+        assert_eq!(
+            normalize_pointer(f64::NAN, 250.0, 1000.0, 500.0, 1920, 1080),
+            None
+        );
     }
 
     #[test]
@@ -665,6 +619,13 @@ mod tests {
     }
 
     #[test]
+    fn viewer_size_preserves_source_aspect_and_fits_available_space() {
+        assert_eq!(fitted_window_size(1280, 720, 1920, 1080), (1280, 720));
+        assert_eq!(fitted_window_size(1920, 1080, 1280, 900), (1280, 720));
+        assert_eq!(fitted_window_size(1080, 1920, 900, 1200), (675, 1200));
+    }
+
+    #[test]
     fn decoder_pipeline_connects_raw_video_caps_with_a_separator() {
         let arguments = decoder_pipeline_arguments(
             "avdec_h264",
@@ -680,15 +641,8 @@ mod tests {
     }
 
     #[test]
-    fn incoming_sender_label_uses_a_short_device_id() {
-        assert_eq!(short_device_id("33e21e1c0e353914"), "33e21e1c");
-    }
-
-    #[test]
-    fn viewer_acceptance_and_stream_shutdown_follow_session_state() {
+    fn viewer_starts_playing_and_stream_shutdown_follow_session_state() {
         let mut viewer = ViewerSession::new(offer());
-        assert_eq!(viewer.state(), ViewerState::AwaitingDecision);
-        viewer.accept().unwrap();
         assert_eq!(viewer.state(), ViewerState::Playing);
         viewer.stream_ended().unwrap();
         assert_eq!(viewer.state(), ViewerState::StreamEnded);
@@ -697,14 +651,8 @@ mod tests {
     }
 
     #[test]
-    fn viewer_rejection_and_close_are_terminal() {
-        let mut rejected = ViewerSession::new(offer());
-        rejected.reject().unwrap();
-        assert_eq!(rejected.state(), ViewerState::Rejected);
-        assert!(rejected.accept().is_err());
-
+    fn viewer_close_is_terminal() {
         let mut closed = ViewerSession::new(offer());
-        closed.accept().unwrap();
         closed.close().unwrap();
         assert_eq!(closed.state(), ViewerState::Closed);
         assert!(closed.stream_ended().is_err());
@@ -737,8 +685,7 @@ mod tests {
     #[test]
     fn viewer_control_and_input_messages_round_trip() {
         let messages = [
-            ViewerMessage::Accept,
-            ViewerMessage::Reject,
+            ViewerMessage::Ready,
             ViewerMessage::Stop,
             ViewerMessage::Ended,
             ViewerMessage::Input {

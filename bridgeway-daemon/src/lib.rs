@@ -129,7 +129,7 @@ impl Daemon {
                             .map(|d| d.hostname.clone())
                     })
                     .unwrap_or_default();
-                let name = device_label(&name, &device_id);
+                let name = device_label(&name);
                 let online = peer.map(|p| p.online).unwrap_or(false);
                 let nearby = peer.map(|p| p.nearby).unwrap_or(false);
                 let edge = edges
@@ -224,24 +224,44 @@ impl Daemon {
             .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
-    async fn cast_screen(
+    async fn cast_window_with_size(
         &self,
-        _device_id: String,
-        _extend_virtual: bool,
+        device_id: String,
+        window_title: String,
+        width: u32,
+        height: u32,
     ) -> zbus::fdo::Result<String> {
-        Err(zbus::fdo::Error::NotSupported(
-            "screen sharing arrives in Phase 4".to_string(),
-        ))
+        validate_cast_window_args(&device_id, &window_title)?;
+        validate_cast_window_dimensions(width, height)?;
+        self.casts
+            .start_window_cast_with_dimensions(&device_id, window_title, (width, height))
+            .await
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+    }
+
+    async fn get_pending_cast_offers(&self) -> Vec<(String, String, String, u32, u32)> {
+        self.casts.pending_offers().await
+    }
+
+    async fn accept_cast(&self, session_id: String) -> zbus::fdo::Result<()> {
+        self.casts
+            .accept_incoming_cast(&session_id)
+            .await
+            .map_err(cast_error_to_dbus)
+    }
+
+    async fn reject_cast(&self, session_id: String) -> zbus::fdo::Result<()> {
+        self.casts
+            .reject_incoming_cast(&session_id)
+            .await
+            .map_err(cast_error_to_dbus)
     }
 
     async fn stop_session(&self, session_id: String) -> zbus::fdo::Result<()> {
         self.casts
             .stop_session(&session_id)
             .await
-            .map_err(|err| match err {
-                CastError::UnknownSession(_) => zbus::fdo::Error::InvalidArgs(err.to_string()),
-                _ => zbus::fdo::Error::Failed(err.to_string()),
-            })
+            .map_err(cast_error_to_dbus)
     }
 
     #[zbus(signal)]
@@ -272,6 +292,16 @@ impl Daemon {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    async fn incoming_cast_offered(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        session_id: String,
+        from_device: String,
+        title: String,
+        width: u32,
+        height: u32,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     async fn cast_session_changed(
         emitter: &zbus::object_server::SignalEmitter<'_>,
         session_id: String,
@@ -290,6 +320,15 @@ impl Daemon {
     ) -> zbus::Result<()>;
 }
 
+fn cast_error_to_dbus(err: CastError) -> zbus::fdo::Error {
+    match &err {
+        CastError::UnknownSession(_) | CastError::InvalidDecision(_) => {
+            zbus::fdo::Error::InvalidArgs(err.to_string())
+        }
+        _ => zbus::fdo::Error::Failed(err.to_string()),
+    }
+}
+
 fn validate_cast_window_args(device_id: &str, window_title: &str) -> zbus::fdo::Result<()> {
     if device_id.trim().is_empty() || window_title.len() > 1024 {
         return Err(zbus::fdo::Error::InvalidArgs(
@@ -299,14 +338,27 @@ fn validate_cast_window_args(device_id: &str, window_title: &str) -> zbus::fdo::
     Ok(())
 }
 
-fn device_label(hostname: &str, device_id: &str) -> String {
-    let name = if hostname.trim().is_empty() {
+fn validate_cast_window_dimensions(width: u32, height: u32) -> zbus::fdo::Result<()> {
+    if width == 0
+        || height == 0
+        || width > 16_384
+        || height > 16_384
+        || u64::from(width) * u64::from(height) > 16_777_216
+    {
+        return Err(zbus::fdo::Error::InvalidArgs(
+            "window dimensions are outside the supported range".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn device_label(hostname: &str) -> String {
+    if hostname.trim().is_empty() {
         "Bridgeway PC"
     } else {
         hostname.trim()
-    };
-    let short_id: String = device_id.chars().take(8).collect();
-    format!("{name} · {short_id}")
+    }
+    .to_string()
 }
 
 fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
@@ -332,18 +384,14 @@ fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_label, resolve_file_uri, validate_cast_window_args};
+    use super::{
+        device_label, resolve_file_uri, validate_cast_window_args, validate_cast_window_dimensions,
+    };
 
     #[test]
-    fn device_labels_disambiguate_pcs_with_the_same_hostname() {
-        assert_eq!(
-            device_label("customer.isp.example", "33e21e1c0e353914"),
-            "customer.isp.example · 33e21e1c"
-        );
-        assert_eq!(
-            device_label("", "7ab4dc201d23c36b"),
-            "Bridgeway PC · 7ab4dc20"
-        );
+    fn device_labels_show_the_hostname_without_a_device_id_suffix() {
+        assert_eq!(device_label("customer.isp.example"), "customer.isp.example");
+        assert_eq!(device_label(""), "Bridgeway PC");
     }
 
     #[test]
@@ -365,5 +413,12 @@ mod tests {
         assert!(validate_cast_window_args("device-1", "Editor").is_ok());
         assert!(validate_cast_window_args("", "Editor").is_err());
         assert!(validate_cast_window_args("device-1", &"x".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn validates_cast_window_dimensions() {
+        assert!(validate_cast_window_dimensions(800, 600).is_ok());
+        assert!(validate_cast_window_dimensions(0, 600).is_err());
+        assert!(validate_cast_window_dimensions(16_384, 16_384).is_err());
     }
 }

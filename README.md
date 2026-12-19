@@ -7,13 +7,13 @@ with the goal of Handoff/AirDrop-like behavior:
 - Universal clipboard
 - File and image drop
 - Live window casting
-- Screen mirroring / extended display
 - Cross-screen cursor and keyboard (Universal Control)
 
-**Status: Phase 1 + Phase 1.5 + Phase 2 (file/image drop and Universal
-Clipboard).** Identity, discovery, TOFU trust, the QUIC mesh, cloud sync of
-`trusted-devices.json`, file/image transfer and clipboard sync over QUIC work.
-Casting and desktop UI are not implemented yet. See [Roadmap](#roadmap).
+**Status: Phase 1 + Phase 1.5 + Phase 2, plus GNOME window casting.** Identity,
+discovery, TOFU trust, the QUIC mesh, cloud sync of `trusted-devices.json`,
+file/image transfer, clipboard sync, and interactive window casting work.
+Screen/second-screen casting is not part of this milestone. See
+[Roadmap](#roadmap).
 
 ## Current status
 
@@ -31,7 +31,7 @@ Casting and desktop UI are not implemented yet. See [Roadmap](#roadmap).
 | File/image drop over QUIC (`SendFile`, zstd/raw chunks, auto-open) | ✅ Implemented |
 | Universal Clipboard (portal lazy fetch, `wl-clipboard`/file fallback) | ✅ Implemented |
 | GNOME Shell Quick Settings, edge drop zones, Nautilus menu | ⏳ Phase 3 |
-| Window/screen cast, GTK4 viewer | ⏳ Phase 4 |
+| Window cast, GTK4 viewer | ✅ Implemented |
 | Universal Control / libei | ⏳ Phase 5 |
 
 ## How it works
@@ -255,9 +255,12 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `RevokeDevice` | `(s) -> b` | Remove a device from local trust store |
 | `SendFile` | `(ssb) -> s` | `(device_id, file_uri_or_path, auto_open)`; returns `transfer_id` and streams over QUIC in the background |
 | `GetClipboardStatus` | `() -> (ssss)` | `(backend, local_offer_id, remote_offer_id, last_mime_type)` for the Universal Clipboard |
-| `CastWindow` | `(ss) -> s` | Returns `NotSupported` until Phase 4 |
-| `CastScreen` | `(sb) -> s` | Returns `NotSupported` until Phase 4 |
-| `StopSession` | `(s)` | Returns `NotSupported` until Phase 4 |
+| `CastWindow` | `(ss) -> s` | Starts a window cast to a trusted online device |
+| `CastWindowWithSize` | `(ssuu) -> s` | Starts a cast using the focused GNOME window's width and height |
+| `GetPendingCastOffers` | `() -> a(sssuu)` | Pending `(session_id, from_device, title, width, height)` requests |
+| `AcceptCast` | `(s)` | Accepts a pending incoming window cast |
+| `RejectCast` | `(s)` | Rejects a pending incoming window cast |
+| `StopSession` | `(s)` | Stops an active cast session |
 
 ### Signals
 
@@ -265,8 +268,12 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 - `IncomingFileReceived(from_device, local_path, mime_type, auto_opened)`
   (emitted after a received file is saved; `auto_opened` reflects whether a
   viewer process was actually launched)
+- `IncomingCastOffered(session_id, from_device, title, width, height)`
+  (emitted when the receiver has a pending window-cast request)
 - `IncomingCastStarted(session_id, from_device, title, kind)`
-  (declared for Phase 4, not emitted yet)
+  (emitted after the receiver accepts and its viewer starts)
+- `CastSessionChanged(session_id, peer_id, state)`
+  (`active`, `stopped`, or `rejected`)
 
 ## Workspace layout
 
@@ -280,8 +287,8 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `bridgeway-clipboard` | Local clipboard backends: portal (lazy), `xclip`, `wl-clipboard` and file store |
 | `bridgeway-daemon` | `bridgewayd` daemon, clipboard coordinator, D-Bus interface and `bridgewayctl` CLI |
 
-Planned crates for later phases: `bridgeway-media`, `bridgeway-viewer`, plus
-GNOME Shell/Nautilus integrations.
+GNOME Shell integration is provided by `gnome-extension`; `bridgeway-media` and
+`bridgeway-viewer` provide window capture and playback.
 
 ## Testing
 
@@ -368,17 +375,18 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
    `SelectionWrite`, `xclip`, `wl-clipboard` and file-store fallbacks).
 4. **Phase 3** — GNOME Shell Quick Settings, edge drag/drop zones, Nautilus
    menu; niri equivalents through CLI/keybindings.
-5. **Phase 4** — Window/screen capture with ScreenCast + GStreamer encode,
-   GTK4 viewer, basic input return; extended display remains experimental.
+5. **Phase 4** — Window capture with ScreenCast + GStreamer encode, GTK4 viewer
+   and basic input return (**implemented**). Screen/second-screen casting is
+   out of scope.
 6. **Phase 5** — Universal Control barriers and libei (`reis`) handoff
    (spike-level).
 
 ## Known limitations
 
-- This is a foundation, not yet an AirDrop/Handoff replacement: casting and
-  desktop UI are still missing. File transfer has no progress/UI notification
-  yet (CLI + D-Bus signal only); auto-open requires `mpv`, `loupe` or `totem`
-  to be installed.
+- This is a foundation, not yet an AirDrop/Handoff replacement: Universal
+  Control and broader desktop integration are still missing. File transfer has
+  no progress/UI notification yet (CLI + D-Bus signal only); auto-open requires
+  `mpv`, `loupe` or `totem` to be installed.
 - Clipboard payloads are limited to 16 MiB. The portal backend follows the
   lazy paste-time fetch but may prompt for a RemoteDesktop/Clipboard session
   permission on first start (GNOME); the `wl-clipboard` backend is eager for
@@ -396,8 +404,8 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
   local-only trust; use a Nextcloud/WebDAV account or `BRIDGEWAY_SYNC_URL` as
   the backend instead. Offline concurrent pushes converge through merge on the
   next sync, using last-writer `last_seen` and sticky revocation tombstones.
-- GNOME Shell extensions and Quick Settings are not implemented; the primary
-  target is niri via D-Bus + CLI.
+- The GNOME Shell extension currently provides window-cast actions only; Quick
+  Settings, edge zones and Nautilus integration are not implemented.
 - The first run may wait up to a couple of seconds for GNOME Keyring service
   activation before falling back to the local `0600` file.
 - If a firewall blocks mDNS or inbound UDP on the advertised QUIC port, peers

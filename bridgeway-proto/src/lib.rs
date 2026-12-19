@@ -17,7 +17,6 @@ pub mod capabilities {
     pub const CLIPBOARD: u64 = 1 << 0;
     pub const FILE_TRANSFER: u64 = 1 << 1;
     pub const WINDOW_CAST: u64 = 1 << 2;
-    pub const SCREEN_CAST: u64 = 1 << 3;
     pub const INPUT_RELAY: u64 = 1 << 4;
 }
 

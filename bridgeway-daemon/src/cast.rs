@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bridgeway_media::{
     CaptureInfo, CaptureSession, InputCapabilities, MediaError, RemoteInputSession,
@@ -13,8 +13,8 @@ use bridgeway_net::{
 };
 use bridgeway_proto::{CastKind, InputEventType};
 use bridgeway_viewer::{ViewerMessage, WindowOffer};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, watch};
 
 use crate::{INTERFACE, OBJECT_PATH};
@@ -31,6 +31,12 @@ pub enum CastError {
     UnknownSession(String),
     #[error("cast peer is not online: {0}")]
     PeerOffline(String),
+    #[error("cast session is not an incoming offer awaiting a decision: {0}")]
+    InvalidDecision(String),
+    #[error("receiver viewer could not start: {0}")]
+    Viewer(#[from] std::io::Error),
+    #[error("receiver viewer did not become ready: {0}")]
+    ViewerStartup(String),
 }
 
 #[derive(Clone)]
@@ -53,24 +59,30 @@ enum CastRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CastState {
     Pending,
+    Accepting,
+    Rejecting,
     Active,
 }
 
 struct ManagedSession {
     peer_id: String,
-    title: String,
     role: CastRole,
     state: CastState,
     cancel_tx: watch::Sender<bool>,
     capture: Option<Arc<Mutex<Option<CaptureSession>>>>,
     capture_info: Option<CaptureInfo>,
     input: Option<Arc<Mutex<Option<RemoteInputSession>>>>,
+    incoming_offer: Option<WindowOffer>,
     viewer: Option<ViewerProcess>,
 }
 
 struct ViewerProcess {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
+}
+
+fn can_decide(role: CastRole, state: CastState) -> bool {
+    role == CastRole::Receiver && state == CastState::Pending
 }
 
 impl CastManager {
@@ -95,7 +107,39 @@ impl CastManager {
         device_id: &str,
         window_title: String,
     ) -> Result<String, CastError> {
-        if !self
+        self.start_window_cast_inner(device_id, window_title, None)
+            .await
+    }
+
+    pub async fn start_window_cast_with_dimensions(
+        &self,
+        device_id: &str,
+        window_title: String,
+        dimensions: (u32, u32),
+    ) -> Result<String, CastError> {
+        self.start_window_cast_inner(device_id, window_title, Some(dimensions))
+            .await
+    }
+
+    async fn start_window_cast_inner(
+        &self,
+        device_id: &str,
+        window_title: String,
+        dimensions: Option<(u32, u32)>,
+    ) -> Result<String, CastError> {
+        self.ensure_peer_online(device_id).await?;
+        let capture = match dimensions {
+            Some(dimensions) => {
+                CaptureSession::start_with_dimensions(window_title.clone(), dimensions).await?
+            }
+            None => CaptureSession::start(window_title.clone()).await?,
+        };
+        self.start_capture_cast(device_id, capture, CastKind::Window)
+            .await
+    }
+
+    async fn ensure_peer_online(&self, device_id: &str) -> Result<(), CastError> {
+        if self
             .inner
             .mesh
             .peers()
@@ -103,10 +147,18 @@ impl CastManager {
             .iter()
             .any(|peer| peer.device_id == device_id && peer.online)
         {
-            return Err(CastError::PeerOffline(device_id.to_string()));
+            Ok(())
+        } else {
+            Err(CastError::PeerOffline(device_id.to_string()))
         }
+    }
 
-        let capture = CaptureSession::start(window_title.clone()).await?;
+    async fn start_capture_cast(
+        &self,
+        device_id: &str,
+        capture: CaptureSession,
+        kind: CastKind,
+    ) -> Result<String, CastError> {
         let info = capture.info().clone();
         let session_id = new_session_id();
         let capture = Arc::new(Mutex::new(Some(capture)));
@@ -115,13 +167,13 @@ impl CastManager {
             session_id.clone(),
             ManagedSession {
                 peer_id: device_id.to_string(),
-                title: info.window_title.clone(),
                 role: CastRole::Source,
                 state: CastState::Pending,
                 cancel_tx,
                 capture: Some(capture),
                 capture_info: Some(info.clone()),
                 input: Some(Arc::new(Mutex::new(None))),
+                incoming_offer: None,
                 viewer: None,
             },
         );
@@ -132,7 +184,7 @@ impl CastManager {
             .offer_cast(
                 device_id,
                 session_id.clone(),
-                CastKind::Window,
+                kind,
                 info.window_title,
                 info.width,
                 info.height,
@@ -186,7 +238,231 @@ impl CastManager {
         }
     }
 
+    pub async fn pending_offers(&self) -> Vec<(String, String, String, u32, u32)> {
+        let sessions = self.inner.sessions.lock().await;
+        let mut offers = sessions
+            .iter()
+            .filter_map(|(session_id, session)| {
+                let offer = session.incoming_offer.as_ref()?;
+                (session.role == CastRole::Receiver && session.state == CastState::Pending).then(
+                    || {
+                        (
+                            session_id.clone(),
+                            offer.from_device.clone(),
+                            offer.title.clone(),
+                            offer.width,
+                            offer.height,
+                        )
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        offers.sort_by(|left, right| left.0.cmp(&right.0));
+        offers
+    }
+
+    pub async fn accept_incoming_cast(&self, session_id: &str) -> Result<(), CastError> {
+        let (peer_id, offer) = {
+            let mut sessions = self.inner.sessions.lock().await;
+            let session = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| CastError::UnknownSession(session_id.to_string()))?;
+            if !can_decide(session.role, session.state) {
+                return Err(CastError::InvalidDecision(session_id.to_string()));
+            }
+            let offer = session
+                .incoming_offer
+                .clone()
+                .ok_or_else(|| CastError::InvalidDecision(session_id.to_string()))?;
+            session.state = CastState::Accepting;
+            (session.peer_id.clone(), offer)
+        };
+
+        let (child, stdin, lines) = match start_viewer(&offer).await {
+            Ok(process) => process,
+            Err(err) => {
+                let _ = self
+                    .inner
+                    .mesh
+                    .answer_cast(&peer_id, session_id, false)
+                    .await;
+                self.remove_local_session(session_id).await;
+                self.emit_session_changed(session_id, &peer_id, "rejected")
+                    .await;
+                return Err(err.into());
+            }
+        };
+        let mut child = Some(child);
+        let inserted = {
+            let mut sessions = self.inner.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(session_id)
+                && session.peer_id == peer_id
+                && session.role == CastRole::Receiver
+                && session.state == CastState::Accepting
+            {
+                session.state = CastState::Active;
+                session.incoming_offer = None;
+                session.viewer = Some(ViewerProcess {
+                    child: child.take().expect("viewer child is only consumed once"),
+                    stdin: Arc::new(Mutex::new(stdin)),
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if !inserted {
+            if let Some(mut child) = child {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            return Err(CastError::InvalidDecision(session_id.to_string()));
+        }
+
+        if let Err(err) = self
+            .inner
+            .mesh
+            .answer_cast(&peer_id, session_id, true)
+            .await
+        {
+            self.remove_local_session(session_id).await;
+            self.emit_session_changed(session_id, &peer_id, "stopped")
+                .await;
+            return Err(err.into());
+        }
+
+        self.spawn_viewer_control(peer_id.clone(), session_id.to_string(), lines);
+        if let Some(bus) = self.inner.bus.get() {
+            if let Err(err) = bus
+                .emit_signal(
+                    None::<&str>,
+                    OBJECT_PATH,
+                    INTERFACE,
+                    "IncomingCastStarted",
+                    &(session_id, &peer_id, &offer.title, "window"),
+                )
+                .await
+            {
+                tracing::warn!("failed to emit IncomingCastStarted: {err}");
+            }
+        }
+        self.emit_session_changed(session_id, &peer_id, "active")
+            .await;
+        Ok(())
+    }
+
+    pub async fn reject_incoming_cast(&self, session_id: &str) -> Result<(), CastError> {
+        let peer_id = {
+            let mut sessions = self.inner.sessions.lock().await;
+            let session = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| CastError::UnknownSession(session_id.to_string()))?;
+            if !can_decide(session.role, session.state) {
+                return Err(CastError::InvalidDecision(session_id.to_string()));
+            }
+            session.state = CastState::Rejecting;
+            session.peer_id.clone()
+        };
+        let result = self
+            .inner
+            .mesh
+            .answer_cast(&peer_id, session_id, false)
+            .await
+            .map_err(CastError::from);
+        self.remove_local_session(session_id).await;
+        self.emit_session_changed(session_id, &peer_id, "rejected")
+            .await;
+        result
+    }
+
+    fn spawn_viewer_control(
+        &self,
+        peer_id: String,
+        session_id: String,
+        mut lines: Lines<BufReader<ChildStdout>>,
+    ) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(action)) => match serde_json::from_str::<ViewerMessage>(&action) {
+                        Ok(ViewerMessage::Input {
+                            event_type,
+                            x_norm,
+                            y_norm,
+                            button_or_key,
+                            state,
+                        }) => {
+                            manager
+                                .handle_viewer_input(
+                                    &peer_id,
+                                    &session_id,
+                                    event_type,
+                                    x_norm,
+                                    y_norm,
+                                    button_or_key,
+                                    state,
+                                )
+                                .await;
+                        }
+                        Ok(message) => {
+                            manager
+                                .handle_viewer_action(&peer_id, &session_id, message)
+                                .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!("invalid viewer message for cast {session_id}: {err}")
+                        }
+                    },
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!("reading viewer events for {session_id} failed: {err}");
+                        break;
+                    }
+                }
+            }
+            manager.handle_viewer_exit(&peer_id, &session_id).await;
+        });
+    }
+
+    async fn emit_incoming_cast_offered(&self, offer: &WindowOffer) {
+        let Some(bus) = self.inner.bus.get() else {
+            tracing::warn!("cannot emit IncomingCastOffered before D-Bus startup");
+            return;
+        };
+        if let Err(err) = bus
+            .emit_signal(
+                None::<&str>,
+                OBJECT_PATH,
+                INTERFACE,
+                "IncomingCastOffered",
+                &(
+                    &offer.session_id,
+                    &offer.from_device,
+                    &offer.title,
+                    offer.width,
+                    offer.height,
+                ),
+            )
+            .await
+        {
+            tracing::warn!("failed to emit IncomingCastOffered: {err}");
+        }
+    }
+
     pub async fn handle_incoming_offer(&self, offer: IncomingCastOffer) {
+        if offer.kind != CastKind::Window {
+            tracing::warn!(
+                "rejecting unsupported cast kind for session {}",
+                offer.session_id
+            );
+            let _ = self
+                .inner
+                .mesh
+                .answer_cast(&offer.from_device, &offer.session_id, false)
+                .await;
+            return;
+        }
         let window = match WindowOffer::new(
             offer.from_device.clone(),
             offer.session_id.clone(),
@@ -194,8 +470,8 @@ impl CastManager {
             offer.width,
             offer.height,
         ) {
-            Ok(window) if offer.kind == CastKind::Window => window,
-            Ok(_) | Err(_) => {
+            Ok(window) => window,
+            Err(_) => {
                 tracing::warn!(
                     "rejecting unsupported or invalid cast offer {}",
                     offer.session_id
@@ -228,82 +504,22 @@ impl CastManager {
             return;
         }
 
-        let (child, stdin, stdout) = match spawn_viewer(&window) {
-            Ok(process) => process,
-            Err(err) => {
-                tracing::warn!("cannot start receiver viewer: {err}");
-                let _ = self
-                    .inner
-                    .mesh
-                    .answer_cast(&offer.from_device, &offer.session_id, false)
-                    .await;
-                return;
-            }
-        };
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         self.inner.sessions.lock().await.insert(
             offer.session_id.clone(),
             ManagedSession {
                 peer_id: offer.from_device.clone(),
-                title: offer.title,
                 role: CastRole::Receiver,
                 state: CastState::Pending,
                 cancel_tx,
                 capture: None,
                 capture_info: None,
                 input: None,
-                viewer: Some(ViewerProcess {
-                    child,
-                    stdin: Arc::new(Mutex::new(stdin)),
-                }),
+                incoming_offer: Some(window.clone()),
+                viewer: None,
             },
         );
-
-        let manager = self.clone();
-        let from_device = window.from_device;
-        let session_id = window.session_id;
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            loop {
-                match lines.next_line().await {
-                    Ok(Some(action)) => match serde_json::from_str::<ViewerMessage>(&action) {
-                        Ok(ViewerMessage::Input {
-                            event_type,
-                            x_norm,
-                            y_norm,
-                            button_or_key,
-                            state,
-                        }) => {
-                            manager
-                                .handle_viewer_input(
-                                    &from_device,
-                                    &session_id,
-                                    event_type,
-                                    x_norm,
-                                    y_norm,
-                                    button_or_key,
-                                    state,
-                                )
-                                .await;
-                        }
-                        Ok(message) => {
-                            manager
-                                .handle_viewer_action(&from_device, &session_id, message)
-                                .await;
-                        }
-                        Err(err) => {
-                            tracing::warn!("invalid viewer message for cast {session_id}: {err}")
-                        }
-                    },
-                    Ok(None) => break,
-                    Err(err) => {
-                        tracing::warn!("reading viewer events for {session_id} failed: {err}");
-                        break;
-                    }
-                }
-            }
-            manager.handle_viewer_exit(&from_device, &session_id).await;
-        });
+        self.emit_incoming_cast_offered(&window).await;
     }
 
     pub async fn handle_cast_answer(&self, answer: IncomingCastAnswer) {
@@ -576,66 +792,7 @@ impl CastManager {
 
     async fn handle_viewer_action(&self, peer_id: &str, session_id: &str, action: ViewerMessage) {
         match action {
-            ViewerMessage::Accept => {
-                let title = {
-                    let mut sessions = self.inner.sessions.lock().await;
-                    let Some(session) = sessions.get_mut(session_id) else {
-                        return;
-                    };
-                    if session.peer_id != peer_id
-                        || session.role != CastRole::Receiver
-                        || session.state != CastState::Pending
-                    {
-                        return;
-                    }
-                    session.state = CastState::Active;
-                    session.title.clone()
-                };
-                if let Err(err) = self.inner.mesh.answer_cast(peer_id, session_id, true).await {
-                    tracing::warn!("cannot accept cast {session_id}: {err}");
-                    self.remove_local_session(session_id).await;
-                    return;
-                }
-                if let Some(bus) = self.inner.bus.get() {
-                    if let Err(err) = bus
-                        .emit_signal(
-                            None::<&str>,
-                            OBJECT_PATH,
-                            INTERFACE,
-                            "IncomingCastStarted",
-                            &(session_id, peer_id, title, "window".to_string()),
-                        )
-                        .await
-                    {
-                        tracing::warn!("failed to emit IncomingCastStarted: {err}");
-                    }
-                } else {
-                    tracing::warn!("cannot emit IncomingCastStarted before D-Bus startup");
-                }
-            }
-            ViewerMessage::Reject => {
-                let pending = self
-                    .inner
-                    .sessions
-                    .lock()
-                    .await
-                    .get(session_id)
-                    .is_some_and(|session| {
-                        session.peer_id == peer_id
-                            && session.role == CastRole::Receiver
-                            && session.state == CastState::Pending
-                    });
-                if pending {
-                    let _ = self
-                        .inner
-                        .mesh
-                        .answer_cast(peer_id, session_id, false)
-                        .await;
-                }
-                self.remove_local_session(session_id).await;
-                self.emit_session_changed(session_id, peer_id, "stopped")
-                    .await;
-            }
+            ViewerMessage::Ready => {}
             ViewerMessage::Stop | ViewerMessage::Ended => {
                 let active = self
                     .inner
@@ -671,7 +828,7 @@ impl CastManager {
             .filter(|session| session.peer_id == peer_id && session.role == CastRole::Receiver)
             .map(|session| session.state);
         match state {
-            Some(CastState::Pending) => {
+            Some(CastState::Pending | CastState::Accepting | CastState::Rejecting) => {
                 let _ = self
                     .inner
                     .mesh
@@ -839,6 +996,34 @@ fn spawn_viewer(
     Ok((child, stdin, stdout))
 }
 
+async fn start_viewer(
+    offer: &WindowOffer,
+) -> Result<(Child, ChildStdin, Lines<BufReader<ChildStdout>>), CastError> {
+    let (mut child, stdin, stdout) = spawn_viewer(offer)?;
+    let mut lines = BufReader::new(stdout).lines();
+    let startup_error = match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await
+    {
+        Ok(Ok(Some(message))) => viewer_readiness_error(&message),
+        Ok(Ok(None)) => Some("viewer exited before becoming ready".to_string()),
+        Ok(Err(err)) => Some(format!("could not read viewer readiness: {err}")),
+        Err(_) => Some("timed out waiting for the viewer to become ready".to_string()),
+    };
+    if let Some(message) = startup_error {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(CastError::ViewerStartup(message));
+    }
+    Ok((child, stdin, lines))
+}
+
+fn viewer_readiness_error(message: &str) -> Option<String> {
+    match serde_json::from_str::<ViewerMessage>(message) {
+        Ok(ViewerMessage::Ready) => None,
+        Ok(_) => Some("viewer sent a control message before readiness".to_string()),
+        Err(err) => Some(format!("viewer sent an invalid readiness message: {err}")),
+    }
+}
+
 fn new_session_id() -> String {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -846,4 +1031,25 @@ fn new_session_id() -> String {
         .as_nanos();
     let serial = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     format!("{timestamp:x}-{serial:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CastRole, CastState, can_decide, viewer_readiness_error};
+
+    #[test]
+    fn incoming_offer_can_be_decided_only_once_by_receiver() {
+        assert!(can_decide(CastRole::Receiver, CastState::Pending));
+        assert!(!can_decide(CastRole::Receiver, CastState::Accepting));
+        assert!(!can_decide(CastRole::Receiver, CastState::Rejecting));
+        assert!(!can_decide(CastRole::Receiver, CastState::Active));
+        assert!(!can_decide(CastRole::Source, CastState::Pending));
+    }
+
+    #[test]
+    fn viewer_startup_requires_a_ready_message() {
+        assert_eq!(viewer_readiness_error(r#"{"type":"ready"}"#), None);
+        assert!(viewer_readiness_error(r#"{"type":"stop"}"#).is_some());
+        assert!(viewer_readiness_error("not JSON").is_some());
+    }
 }

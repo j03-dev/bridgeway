@@ -15,6 +15,11 @@ export default class BridgewayExtension extends Extension {
     enable() {
         this._enabled = true;
         this._sessions = new Map();
+        this._incomingOffers = new Map();
+        this._incomingOfferRevision = 0;
+        this._resolvedIncomingOffers = new Map();
+        this._incomingRefreshes = 0;
+        this._peerNames = new Map();
         this._pendingSignals = new Map();
         this._pendingInputStatus = new Map();
         this._pendingStarts = new Map();
@@ -30,19 +35,29 @@ export default class BridgewayExtension extends Extension {
 
         this._shareMenu = new PopupMenu.PopupSubMenuMenuItem(_('Share a Window…'));
         this._shareMenu.menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Loading devices…')));
+        this._indicator.menu.connect('open-state-changed', (_menu, open) => {
+            if (open)
+                this._refreshIncomingOffers();
+        });
         this._shareMenu.menu.connect('open-state-changed', (_menu, open) => {
             if (open)
                 this._refreshPeers();
         });
         this._indicator.menu.addMenuItem(this._shareMenu);
-        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._incomingSeparatorBefore = new PopupMenu.PopupSeparatorMenuItem();
+        this._indicator.menu.addMenuItem(this._incomingSeparatorBefore);
+        this._incomingSection = new PopupMenu.PopupMenuSection();
+        this._indicator.menu.addMenuItem(this._incomingSection);
+        this._incomingSeparatorAfter = new PopupMenu.PopupSeparatorMenuItem();
+        this._indicator.menu.addMenuItem(this._incomingSeparatorAfter);
         this._activeSection = new PopupMenu.PopupMenuSection();
         this._indicator.menu.addMenuItem(this._activeSection);
+        this._rebuildIncomingMenu();
         this._rebuildActiveMenu();
         Main.panel.addToStatusArea(this.uuid, this._indicator);
 
         this._connectProxy().catch(error => {
-            this._notify(_('Bridgeway is unavailable'), error.message);
+            console.debug(`Bridgeway: D-Bus is not ready yet: ${error.message}`);
         });
     }
 
@@ -53,6 +68,9 @@ export default class BridgewayExtension extends Extension {
             this._call('StopSession', new GLib.Variant('(s)', [sessionId])).catch(() => {});
         }
         this._sessions.clear();
+        this._incomingOffers.clear();
+        this._resolvedIncomingOffers.clear();
+        this._peerNames.clear();
         this._pendingSignals.clear();
         this._pendingInputStatus.clear();
         this._pendingStarts.clear();
@@ -112,32 +130,72 @@ export default class BridgewayExtension extends Extension {
     }
 
     async _refreshPeers() {
-        this._shareMenu.menu.removeAll();
+        if (!this._enabled)
+            return;
+        const menus = [this._shareMenu.menu];
+        for (const menu of menus)
+            menu.removeAll();
         try {
             const reply = await this._call('GetAccountDevices');
             if (!this._enabled)
                 return;
             const rows = reply.deep_unpack()[0];
+            this._peerNames = new Map(rows.map(([deviceId, name]) => [deviceId, name]));
             const peers = rows
                 .map(([deviceId, name, online]) => ({deviceId, name, online}))
                 .filter(peer => peer.online);
             if (peers.length === 0) {
-                this._shareMenu.menu.addMenuItem(
-                    new PopupMenu.PopupMenuItem(_('No trusted PCs online'))
-                );
+                for (const menu of menus)
+                    menu.addMenuItem(new PopupMenu.PopupMenuItem(_('No trusted PCs online')));
                 return;
             }
 
             for (const peer of peers) {
-                const item = new PopupMenu.PopupMenuItem(peer.name || peer.deviceId);
-                item.connect('activate', () => this._startCast(peer));
-                this._shareMenu.menu.addMenuItem(item);
+                const windowItem = new PopupMenu.PopupMenuItem(peer.name || peer.deviceId);
+                windowItem.connect('activate', () => this._startCast(peer));
+                this._shareMenu.menu.addMenuItem(windowItem);
             }
         } catch (error) {
-            this._shareMenu.menu.addMenuItem(
-                new PopupMenu.PopupMenuItem(_('Bridgeway daemon unavailable'))
-            );
+            if (!this._enabled)
+                return;
+            for (const menu of menus)
+                menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Bridgeway daemon unavailable')));
             this._notify(_('Could not list Bridgeway PCs'), error.message);
+        }
+    }
+
+    async _refreshIncomingOffers() {
+        if (!this._enabled)
+            return;
+        const revision = this._incomingOfferRevision;
+        this._incomingRefreshes++;
+        try {
+            const reply = await this._call('GetPendingCastOffers');
+            if (!this._enabled)
+                return;
+            const rows = reply.deep_unpack()[0];
+            const offers = new Map(rows.map(([sessionId, fromDevice, title, width, height]) => [
+                sessionId,
+                {sessionId, fromDevice, title, width, height},
+            ]));
+            if (revision !== this._incomingOfferRevision) {
+                for (const [sessionId, resolvedAt] of this._resolvedIncomingOffers) {
+                    if (resolvedAt > revision)
+                        offers.delete(sessionId);
+                }
+                for (const [sessionId, offer] of this._incomingOffers) {
+                    if (!offers.has(sessionId))
+                        offers.set(sessionId, offer);
+                }
+            }
+            this._incomingOffers = offers;
+            this._rebuildIncomingMenu();
+        } catch (error) {
+            console.warn(`Bridgeway: could not refresh incoming cast offers: ${error.message}`);
+        } finally {
+            this._incomingRefreshes--;
+            if (this._incomingRefreshes === 0)
+                this._resolvedIncomingOffers.clear();
         }
     }
 
@@ -149,14 +207,20 @@ export default class BridgewayExtension extends Extension {
         }
 
         const title = source.get_title() || _('Shared window');
+        const rect = source.get_frame_rect();
         this._pendingStarts.set(
             peer.deviceId,
             (this._pendingStarts.get(peer.deviceId) ?? 0) + 1
         );
         try {
             const reply = await this._call(
-                'CastWindow',
-                new GLib.Variant('(ss)', [peer.deviceId, title])
+                'CastWindowWithSize',
+                new GLib.Variant('(ssuu)', [
+                    peer.deviceId,
+                    title,
+                    Math.max(1, rect.width),
+                    Math.max(1, rect.height),
+                ])
             );
             const [sessionId] = reply.deep_unpack();
             if (!this._enabled) {
@@ -164,6 +228,8 @@ export default class BridgewayExtension extends Extension {
                 return;
             }
             const session = {
+                kind: 'window',
+                role: 'source',
                 source,
                 title,
                 peerName: peer.name || peer.deviceId,
@@ -202,6 +268,34 @@ export default class BridgewayExtension extends Extension {
                 this._refreshPeers();
             return;
         }
+        if (name === 'IncomingCastOffered') {
+            const [sessionId, fromDevice, title, width, height] = values;
+            this._incomingOffers.set(sessionId, {sessionId, fromDevice, title, width, height});
+            this._incomingOfferRevision++;
+            this._resolvedIncomingOffers.delete(sessionId);
+            this._rebuildIncomingMenu();
+            const peerName = this._peerNames.get(fromDevice) || fromDevice;
+            this._notify(
+                _('Incoming window cast'),
+                `${peerName} wants to share “${title}”. Open Bridgeway to accept or decline.`
+            );
+            return;
+        }
+        if (name === 'IncomingCastStarted') {
+            const [sessionId, fromDevice, title] = values;
+            this._incomingOffers.delete(sessionId);
+            this._markOfferResolved(sessionId);
+            this._sessions.set(sessionId, {
+                kind: 'window',
+                role: 'receiver',
+                title,
+                peerName: this._peerNames.get(fromDevice) || fromDevice,
+                minimizedByUs: false,
+            });
+            this._rebuildIncomingMenu();
+            this._rebuildActiveMenu();
+            return;
+        }
         if (name === 'CastInputStatus') {
             const [sessionId, deviceId, keyboard, pointer, detail] = values;
             const status = {keyboard, pointer, detail};
@@ -215,6 +309,12 @@ export default class BridgewayExtension extends Extension {
             return;
 
         const [sessionId, deviceId, state] = values;
+        if (state === 'stopped' || state === 'rejected') {
+            if (this._incomingOffers.delete(sessionId)) {
+                this._markOfferResolved(sessionId);
+                this._rebuildIncomingMenu();
+            }
+        }
         if (!this._sessions.has(sessionId)) {
             if ((this._pendingStarts.get(deviceId) ?? 0) > 0)
                 this._pendingSignals.set(sessionId, {state});
@@ -229,11 +329,19 @@ export default class BridgewayExtension extends Extension {
             return;
 
         if (state === 'active') {
-            if (!session.source.minimized) {
+            if (session.role === 'source' && session.kind === 'window' &&
+                session.source && !session.source.minimized) {
                 session.source.minimize();
                 session.minimizedByUs = true;
             }
-            this._notify(_('Window shared'), _('The receiver accepted the cast.'));
+            if (session.role === 'receiver') {
+                this._notify(
+                    _('Viewing shared window'),
+                    `${session.peerName} is sharing “${session.title}”.`
+                );
+            } else {
+                this._notify(_('Window shared'), _('The receiver accepted the cast.'));
+            }
         } else if (state === 'stopped') {
             this._restoreSource(session);
             this._sessions.delete(sessionId);
@@ -249,8 +357,13 @@ export default class BridgewayExtension extends Extension {
         );
     }
 
+    _markOfferResolved(sessionId) {
+        this._incomingOfferRevision++;
+        this._resolvedIncomingOffers.set(sessionId, this._incomingOfferRevision);
+    }
+
     _restoreSource(session) {
-        if (!session.minimizedByUs)
+        if (!session.minimizedByUs || !session.source)
             return;
         try {
             if (session.source.minimized)
@@ -264,16 +377,14 @@ export default class BridgewayExtension extends Extension {
     _rebuildActiveMenu() {
         this._activeSection.removeAll();
         if (this._sessions.size === 0) {
-            this._activeSection.addMenuItem(
-                new PopupMenu.PopupMenuItem(_('No active window casts'))
-            );
+            this._updateMenuVisibility();
             return;
         }
 
         for (const [sessionId, session] of this._sessions) {
-            const item = new PopupMenu.PopupMenuItem(
-                `${_('Stop sharing')} “${session.title}” → ${session.peerName}`
-            );
+            const action = session.role === 'receiver' ? _('Stop viewing') : _('Stop sharing');
+            const label = `${action} “${session.title}” → ${session.peerName}`;
+            const item = new PopupMenu.PopupMenuItem(label);
             item.connect('activate', () => {
                 this._call('StopSession', new GLib.Variant('(s)', [sessionId])).catch(error => {
                     this._restoreSource(session);
@@ -283,6 +394,59 @@ export default class BridgewayExtension extends Extension {
                 });
             });
             this._activeSection.addMenuItem(item);
+        }
+        this._updateMenuVisibility();
+    }
+
+    _rebuildIncomingMenu() {
+        this._incomingSection.removeAll();
+        if (this._incomingOffers.size === 0) {
+            this._updateMenuVisibility();
+            return;
+        }
+
+        for (const [sessionId, offer] of this._incomingOffers) {
+            const peerName = this._peerNames.get(offer.fromDevice) || offer.fromDevice;
+            const request = new PopupMenu.PopupSubMenuMenuItem(
+                `${peerName}: “${offer.title}” (${offer.width}×${offer.height})`
+            );
+            const accept = new PopupMenu.PopupMenuItem(_('Accept'));
+            accept.connect('activate', () => this._respondToOffer(sessionId, true));
+            const decline = new PopupMenu.PopupMenuItem(_('Decline'));
+            decline.connect('activate', () => this._respondToOffer(sessionId, false));
+            request.menu.addMenuItem(accept);
+            request.menu.addMenuItem(decline);
+            this._incomingSection.addMenuItem(request);
+        }
+        this._updateMenuVisibility();
+    }
+
+    _updateMenuVisibility() {
+        const hasIncomingOffers = this._incomingOffers.size > 0;
+        const hasActiveCasts = this._sessions.size > 0;
+        this._incomingSeparatorBefore.actor.visible = hasIncomingOffers;
+        this._incomingSection.actor.visible = hasIncomingOffers;
+        this._incomingSeparatorAfter.actor.visible = hasIncomingOffers && hasActiveCasts;
+        this._activeSection.actor.visible = hasActiveCasts;
+    }
+
+    async _respondToOffer(sessionId, accept) {
+        if (!this._incomingOffers.has(sessionId))
+            return;
+        try {
+            await this._call(
+                accept ? 'AcceptCast' : 'RejectCast',
+                new GLib.Variant('(s)', [sessionId])
+            );
+            this._incomingOffers.delete(sessionId);
+            this._markOfferResolved(sessionId);
+            this._rebuildIncomingMenu();
+        } catch (error) {
+            this._notify(
+                accept ? _('Could not accept window cast') : _('Could not decline window cast'),
+                error.message
+            );
+            this._refreshIncomingOffers();
         }
     }
 
