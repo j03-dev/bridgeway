@@ -59,6 +59,7 @@ enum CastState {
 struct ManagedSession {
     peer_id: String,
     title: String,
+    kind: CastKind,
     role: CastRole,
     state: CastState,
     cancel_tx: watch::Sender<bool>,
@@ -95,7 +96,25 @@ impl CastManager {
         device_id: &str,
         window_title: String,
     ) -> Result<String, CastError> {
-        if !self
+        self.ensure_peer_online(device_id).await?;
+        let capture = CaptureSession::start(window_title.clone()).await?;
+        self.start_capture_cast(device_id, capture, CastKind::Window)
+            .await
+    }
+
+    pub async fn start_screen_cast(
+        &self,
+        device_id: &str,
+        extend_virtual: bool,
+    ) -> Result<String, CastError> {
+        self.ensure_peer_online(device_id).await?;
+        let capture = CaptureSession::start_screen(extend_virtual).await?;
+        self.start_capture_cast(device_id, capture, CastKind::Screen)
+            .await
+    }
+
+    async fn ensure_peer_online(&self, device_id: &str) -> Result<(), CastError> {
+        if self
             .inner
             .mesh
             .peers()
@@ -103,10 +122,18 @@ impl CastManager {
             .iter()
             .any(|peer| peer.device_id == device_id && peer.online)
         {
-            return Err(CastError::PeerOffline(device_id.to_string()));
+            Ok(())
+        } else {
+            Err(CastError::PeerOffline(device_id.to_string()))
         }
+    }
 
-        let capture = CaptureSession::start(window_title.clone()).await?;
+    async fn start_capture_cast(
+        &self,
+        device_id: &str,
+        capture: CaptureSession,
+        kind: CastKind,
+    ) -> Result<String, CastError> {
         let info = capture.info().clone();
         let session_id = new_session_id();
         let capture = Arc::new(Mutex::new(Some(capture)));
@@ -116,6 +143,7 @@ impl CastManager {
             ManagedSession {
                 peer_id: device_id.to_string(),
                 title: info.window_title.clone(),
+                kind,
                 role: CastRole::Source,
                 state: CastState::Pending,
                 cancel_tx,
@@ -132,7 +160,7 @@ impl CastManager {
             .offer_cast(
                 device_id,
                 session_id.clone(),
-                CastKind::Window,
+                kind,
                 info.window_title,
                 info.width,
                 info.height,
@@ -187,15 +215,16 @@ impl CastManager {
     }
 
     pub async fn handle_incoming_offer(&self, offer: IncomingCastOffer) {
-        let window = match WindowOffer::new(
+        let window = match WindowOffer::new_with_kind(
             offer.from_device.clone(),
             offer.session_id.clone(),
+            offer.kind,
             offer.title.clone(),
             offer.width,
             offer.height,
         ) {
-            Ok(window) if offer.kind == CastKind::Window => window,
-            Ok(_) | Err(_) => {
+            Ok(window) => window,
+            Err(_) => {
                 tracing::warn!(
                     "rejecting unsupported or invalid cast offer {}",
                     offer.session_id
@@ -246,6 +275,7 @@ impl CastManager {
             ManagedSession {
                 peer_id: offer.from_device.clone(),
                 title: offer.title,
+                kind: offer.kind,
                 role: CastRole::Receiver,
                 state: CastState::Pending,
                 cancel_tx,
@@ -577,7 +607,7 @@ impl CastManager {
     async fn handle_viewer_action(&self, peer_id: &str, session_id: &str, action: ViewerMessage) {
         match action {
             ViewerMessage::Accept => {
-                let title = {
+                let (title, kind) = {
                     let mut sessions = self.inner.sessions.lock().await;
                     let Some(session) = sessions.get_mut(session_id) else {
                         return;
@@ -589,7 +619,7 @@ impl CastManager {
                         return;
                     }
                     session.state = CastState::Active;
-                    session.title.clone()
+                    (session.title.clone(), session.kind)
                 };
                 if let Err(err) = self.inner.mesh.answer_cast(peer_id, session_id, true).await {
                     tracing::warn!("cannot accept cast {session_id}: {err}");
@@ -603,7 +633,15 @@ impl CastManager {
                             OBJECT_PATH,
                             INTERFACE,
                             "IncomingCastStarted",
-                            &(session_id, peer_id, title, "window".to_string()),
+                            &(
+                                session_id,
+                                peer_id,
+                                title,
+                                match kind {
+                                    CastKind::Window => "window",
+                                    CastKind::Screen => "screen",
+                                },
+                            ),
                         )
                         .await
                     {
@@ -817,6 +855,11 @@ fn spawn_viewer(
         .arg(&offer.from_device)
         .arg("--session")
         .arg(&offer.session_id)
+        .arg("--kind")
+        .arg(match offer.kind {
+            CastKind::Window => "window",
+            CastKind::Screen => "screen",
+        })
         .arg("--title")
         .arg(&offer.title)
         .arg("--width")

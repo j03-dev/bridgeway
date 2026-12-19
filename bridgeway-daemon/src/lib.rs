@@ -129,7 +129,7 @@ impl Daemon {
                             .map(|d| d.hostname.clone())
                     })
                     .unwrap_or_default();
-                let name = device_label(&name, &device_id);
+                let name = device_label(&name);
                 let online = peer.map(|p| p.online).unwrap_or(false);
                 let nearby = peer.map(|p| p.nearby).unwrap_or(false);
                 let edge = edges
@@ -226,12 +226,14 @@ impl Daemon {
 
     async fn cast_screen(
         &self,
-        _device_id: String,
-        _extend_virtual: bool,
+        device_id: String,
+        extend_virtual: bool,
     ) -> zbus::fdo::Result<String> {
-        Err(zbus::fdo::Error::NotSupported(
-            "screen sharing arrives in Phase 4".to_string(),
-        ))
+        validate_cast_screen_args(&device_id)?;
+        self.casts
+            .start_screen_cast(&device_id, extend_virtual)
+            .await
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
     async fn stop_session(&self, session_id: String) -> zbus::fdo::Result<()> {
@@ -299,14 +301,22 @@ fn validate_cast_window_args(device_id: &str, window_title: &str) -> zbus::fdo::
     Ok(())
 }
 
-fn device_label(hostname: &str, device_id: &str) -> String {
-    let name = if hostname.trim().is_empty() {
+fn validate_cast_screen_args(device_id: &str) -> zbus::fdo::Result<()> {
+    if device_id.trim().is_empty() {
+        return Err(zbus::fdo::Error::InvalidArgs(
+            "target device must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn device_label(hostname: &str) -> String {
+    if hostname.trim().is_empty() {
         "Bridgeway PC"
     } else {
         hostname.trim()
-    };
-    let short_id: String = device_id.chars().take(8).collect();
-    format!("{name} · {short_id}")
+    }
+    .to_string()
 }
 
 fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
@@ -332,18 +342,14 @@ fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_label, resolve_file_uri, validate_cast_window_args};
+    use super::{
+        device_label, resolve_file_uri, validate_cast_screen_args, validate_cast_window_args,
+    };
 
     #[test]
-    fn device_labels_disambiguate_pcs_with_the_same_hostname() {
-        assert_eq!(
-            device_label("customer.isp.example", "33e21e1c0e353914"),
-            "customer.isp.example · 33e21e1c"
-        );
-        assert_eq!(
-            device_label("", "7ab4dc201d23c36b"),
-            "Bridgeway PC · 7ab4dc20"
-        );
+    fn device_labels_show_the_hostname_without_a_device_id_suffix() {
+        assert_eq!(device_label("customer.isp.example"), "customer.isp.example");
+        assert_eq!(device_label(""), "Bridgeway PC");
     }
 
     #[test]
@@ -365,5 +371,11 @@ mod tests {
         assert!(validate_cast_window_args("device-1", "Editor").is_ok());
         assert!(validate_cast_window_args("", "Editor").is_err());
         assert!(validate_cast_window_args("device-1", &"x".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn validates_cast_screen_dbus_arguments() {
+        assert!(validate_cast_screen_args("device-1").is_ok());
+        assert!(validate_cast_screen_args("").is_err());
     }
 }

@@ -30,11 +30,15 @@ export default class BridgewayExtension extends Extension {
 
         this._shareMenu = new PopupMenu.PopupSubMenuMenuItem(_('Share a Window…'));
         this._shareMenu.menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Loading devices…')));
-        this._shareMenu.menu.connect('open-state-changed', (_menu, open) => {
-            if (open)
-                this._refreshPeers();
-        });
+        this._screenMenu = new PopupMenu.PopupSubMenuMenuItem(_('Use as a Second Screen…'));
+        this._screenMenu.menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Loading devices…')));
+        for (const menu of [this._shareMenu.menu, this._screenMenu.menu])
+            menu.connect('open-state-changed', (_menu, open) => {
+                if (open)
+                    this._refreshPeers();
+            });
         this._indicator.menu.addMenuItem(this._shareMenu);
+        this._indicator.menu.addMenuItem(this._screenMenu);
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._activeSection = new PopupMenu.PopupMenuSection();
         this._indicator.menu.addMenuItem(this._activeSection);
@@ -56,6 +60,7 @@ export default class BridgewayExtension extends Extension {
         this._pendingSignals.clear();
         this._pendingInputStatus.clear();
         this._pendingStarts.clear();
+        this._screenMenu = null;
 
         if (this._proxy && this._signalId)
             this._proxy.disconnect(this._signalId);
@@ -112,7 +117,11 @@ export default class BridgewayExtension extends Extension {
     }
 
     async _refreshPeers() {
-        this._shareMenu.menu.removeAll();
+        if (!this._enabled)
+            return;
+        const menus = [this._shareMenu.menu, this._screenMenu.menu];
+        for (const menu of menus)
+            menu.removeAll();
         try {
             const reply = await this._call('GetAccountDevices');
             if (!this._enabled)
@@ -122,21 +131,25 @@ export default class BridgewayExtension extends Extension {
                 .map(([deviceId, name, online]) => ({deviceId, name, online}))
                 .filter(peer => peer.online);
             if (peers.length === 0) {
-                this._shareMenu.menu.addMenuItem(
-                    new PopupMenu.PopupMenuItem(_('No trusted PCs online'))
-                );
+                for (const menu of menus)
+                    menu.addMenuItem(new PopupMenu.PopupMenuItem(_('No trusted PCs online')));
                 return;
             }
 
             for (const peer of peers) {
-                const item = new PopupMenu.PopupMenuItem(peer.name || peer.deviceId);
-                item.connect('activate', () => this._startCast(peer));
-                this._shareMenu.menu.addMenuItem(item);
+                const windowItem = new PopupMenu.PopupMenuItem(peer.name || peer.deviceId);
+                windowItem.connect('activate', () => this._startCast(peer));
+                this._shareMenu.menu.addMenuItem(windowItem);
+
+                const screenItem = new PopupMenu.PopupMenuItem(peer.name || peer.deviceId);
+                screenItem.connect('activate', () => this._startScreenCast(peer));
+                this._screenMenu.menu.addMenuItem(screenItem);
             }
         } catch (error) {
-            this._shareMenu.menu.addMenuItem(
-                new PopupMenu.PopupMenuItem(_('Bridgeway daemon unavailable'))
-            );
+            if (!this._enabled)
+                return;
+            for (const menu of menus)
+                menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Bridgeway daemon unavailable')));
             this._notify(_('Could not list Bridgeway PCs'), error.message);
         }
     }
@@ -164,6 +177,7 @@ export default class BridgewayExtension extends Extension {
                 return;
             }
             const session = {
+                kind: 'window',
                 source,
                 title,
                 peerName: peer.name || peer.deviceId,
@@ -193,12 +207,64 @@ export default class BridgewayExtension extends Extension {
         }
     }
 
+    async _startScreenCast(peer) {
+        this._pendingStarts.set(
+            peer.deviceId,
+            (this._pendingStarts.get(peer.deviceId) ?? 0) + 1
+        );
+        try {
+            const reply = await this._call(
+                'CastScreen',
+                new GLib.Variant('(sb)', [peer.deviceId, true])
+            );
+            const [sessionId] = reply.deep_unpack();
+            if (!this._enabled) {
+                this._call('StopSession', new GLib.Variant('(s)', [sessionId])).catch(() => {});
+                return;
+            }
+            const session = {
+                kind: 'screen',
+                title: _('Second screen'),
+                peerName: peer.name || peer.deviceId,
+                minimizedByUs: false,
+            };
+            this._sessions.set(sessionId, session);
+            this._rebuildActiveMenu();
+
+            const earlySignal = this._pendingSignals.get(sessionId);
+            if (earlySignal) {
+                this._pendingSignals.delete(sessionId);
+                this._applySessionState(sessionId, earlySignal.state);
+            }
+            const earlyInputStatus = this._pendingInputStatus.get(sessionId);
+            if (earlyInputStatus) {
+                this._pendingInputStatus.delete(sessionId);
+                this._showInputStatus(
+                    earlyInputStatus.keyboard,
+                    earlyInputStatus.pointer,
+                    earlyInputStatus.detail
+                );
+            }
+        } catch (error) {
+            this._notify(
+                _('Could not start second screen'),
+                `${error.message}\n${_('For an interactive fallback, use Share a Window…')}`
+            );
+        } finally {
+            const pending = this._pendingStarts.get(peer.deviceId) ?? 0;
+            if (pending <= 1)
+                this._pendingStarts.delete(peer.deviceId);
+            else
+                this._pendingStarts.set(peer.deviceId, pending - 1);
+        }
+    }
+
     _onSignal(name, parameters) {
         if (!this._enabled)
             return;
         const values = parameters.deep_unpack();
         if (name === 'DeviceStatusChanged') {
-            if (this._shareMenu.menu.isOpen)
+            if (this._shareMenu.menu.isOpen || this._screenMenu.menu.isOpen)
                 this._refreshPeers();
             return;
         }
@@ -229,11 +295,18 @@ export default class BridgewayExtension extends Extension {
             return;
 
         if (state === 'active') {
-            if (!session.source.minimized) {
+            if (session.kind === 'window' && !session.source.minimized) {
                 session.source.minimize();
                 session.minimizedByUs = true;
             }
-            this._notify(_('Window shared'), _('The receiver accepted the cast.'));
+            if (session.kind === 'screen') {
+                this._notify(
+                    _('Second screen connected'),
+                    _('Open Settings → Displays and position the Bridgeway monitor where you want it.')
+                );
+            } else {
+                this._notify(_('Window shared'), _('The receiver accepted the cast.'));
+            }
         } else if (state === 'stopped') {
             this._restoreSource(session);
             this._sessions.delete(sessionId);
@@ -265,21 +338,27 @@ export default class BridgewayExtension extends Extension {
         this._activeSection.removeAll();
         if (this._sessions.size === 0) {
             this._activeSection.addMenuItem(
-                new PopupMenu.PopupMenuItem(_('No active window casts'))
+                new PopupMenu.PopupMenuItem(_('No active casts'))
             );
             return;
         }
 
         for (const [sessionId, session] of this._sessions) {
-            const item = new PopupMenu.PopupMenuItem(
-                `${_('Stop sharing')} “${session.title}” → ${session.peerName}`
-            );
+            const label = session.kind === 'screen'
+                ? `${_('Stop second screen')} → ${session.peerName}`
+                : `${_('Stop sharing')} “${session.title}” → ${session.peerName}`;
+            const item = new PopupMenu.PopupMenuItem(label);
             item.connect('activate', () => {
                 this._call('StopSession', new GLib.Variant('(s)', [sessionId])).catch(error => {
                     this._restoreSource(session);
                     this._sessions.delete(sessionId);
                     this._rebuildActiveMenu();
-                    this._notify(_('Could not stop window cast'), error.message);
+                    this._notify(
+                        session.kind === 'screen'
+                            ? _('Could not stop second screen')
+                            : _('Could not stop window cast'),
+                        error.message
+                    );
                 });
             });
             this._activeSection.addMenuItem(item);

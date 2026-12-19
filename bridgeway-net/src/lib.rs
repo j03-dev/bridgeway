@@ -387,11 +387,6 @@ impl Mesh {
         height: u32,
         codec: String,
     ) -> Result<(), NetError> {
-        if kind != CastKind::Window {
-            return Err(NetError::Cast(
-                "only window casts are supported".to_string(),
-            ));
-        }
         if !valid_cast_offer(&session_id, &title, width, height, &codec) {
             return Err(NetError::Cast("invalid cast offer metadata".to_string()));
         }
@@ -1426,13 +1421,6 @@ async fn handle_connection(
             }) => {
                 if !valid_cast_offer(&session_id, &title, width, height, &codec) {
                     tracing::warn!("ignoring invalid cast offer from {device_id}");
-                    let _ = control_tx.try_send(Frame::CastAck {
-                        session_id,
-                        accepted: false,
-                    });
-                    continue;
-                }
-                if kind != CastKind::Window {
                     let _ = control_tx.try_send(Frame::CastAck {
                         session_id,
                         accepted: false,

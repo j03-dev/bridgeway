@@ -1,12 +1,13 @@
 //! Receiver-side window-cast state and optional GTK4 viewer.
 
-use bridgeway_proto::InputEventType;
+use bridgeway_proto::{CastKind, InputEventType};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowOffer {
     pub from_device: String,
     pub session_id: String,
+    pub kind: CastKind,
     pub title: String,
     pub width: u32,
     pub height: u32,
@@ -16,6 +17,24 @@ impl WindowOffer {
     pub fn new(
         from_device: String,
         session_id: String,
+        title: String,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, ViewerError> {
+        Self::new_with_kind(
+            from_device,
+            session_id,
+            CastKind::Window,
+            title,
+            width,
+            height,
+        )
+    }
+
+    pub fn new_with_kind(
+        from_device: String,
+        session_id: String,
+        kind: CastKind,
         title: String,
         width: u32,
         height: u32,
@@ -36,6 +55,7 @@ impl WindowOffer {
         Ok(Self {
             from_device,
             session_id,
+            kind,
             title,
             width,
             height,
@@ -62,6 +82,46 @@ pub enum ViewerMessage {
 #[cfg(any(feature = "gtk-ui", test))]
 fn gtk_application_arguments(arguments: impl IntoIterator<Item = String>) -> Vec<String> {
     arguments.into_iter().take(1).collect()
+}
+
+#[cfg(any(feature = "gtk-ui", test))]
+fn should_fullscreen(kind: CastKind) -> bool {
+    kind == CastKind::Screen
+}
+
+#[cfg(any(feature = "gtk-ui", test))]
+fn normalize_pointer(
+    x: f64,
+    y: f64,
+    widget_width: f64,
+    widget_height: f64,
+    frame_width: u32,
+    frame_height: u32,
+) -> Option<(f32, f32)> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !widget_width.is_finite()
+        || !widget_height.is_finite()
+        || widget_width <= 0.0
+        || widget_height <= 0.0
+        || frame_width == 0
+        || frame_height == 0
+    {
+        return None;
+    }
+    let scale =
+        (widget_width / f64::from(frame_width)).min(widget_height / f64::from(frame_height));
+    let drawn_width = f64::from(frame_width) * scale;
+    let drawn_height = f64::from(frame_height) * scale;
+    let left = (widget_width - drawn_width) / 2.0;
+    let top = (widget_height - drawn_height) / 2.0;
+    if x < left || y < top || x >= left + drawn_width || y >= top + drawn_height {
+        return None;
+    }
+    Some((
+        ((x - left) / drawn_width) as f32,
+        ((y - top) / drawn_height) as f32,
+    ))
 }
 
 #[cfg(any(feature = "gtk-ui", test))]
@@ -201,14 +261,23 @@ pub mod gtk_ui {
         app.connect_activate(move |app| {
             let window = gtk4::ApplicationWindow::builder()
                 .application(app)
-                .title(&activation_offer.title)
+                .title(if crate::should_fullscreen(activation_offer.kind) {
+                    "Bridgeway — Second Screen"
+                } else {
+                    &activation_offer.title
+                })
                 .decorated(false)
                 .default_width(activation_offer.width.min(1280) as i32)
                 .default_height(activation_offer.height.min(900) as i32)
                 .build();
             let content = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
             let prompt = gtk4::Label::new(Some(&format!(
-                "Incoming cast to this PC from PC {}: “{}” ({}×{}). Accept?",
+                "Incoming {} cast to this PC from PC {}: “{}” ({}×{}). Accept?",
+                if crate::should_fullscreen(activation_offer.kind) {
+                    "second-screen"
+                } else {
+                    "window"
+                },
                 crate::short_device_id(&activation_offer.from_device),
                 activation_offer.title,
                 activation_offer.width,
@@ -221,6 +290,7 @@ pub mod gtk_ui {
             picture.set_vexpand(true);
             picture.set_visible(false);
             let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            actions.set_halign(gtk4::Align::Center);
             let accept = gtk4::Button::with_label("Accept");
             let reject = gtk4::Button::with_label("Decline");
             actions.append(&accept);
@@ -239,6 +309,7 @@ pub mod gtk_ui {
             let decoder_child_for_accept = decoder_child.clone();
             let frame_thread_for_accept = frame_thread.clone();
             let prompt_for_startup = prompt.clone();
+            let window_for_accept = window.clone();
             let picture_for_button = picture.clone();
             let actions_for_button = actions.clone();
             let prompt_for_button = prompt.clone();
@@ -279,6 +350,10 @@ pub mod gtk_ui {
                 actions_for_button.set_visible(false);
                 prompt_for_button.set_label(&title_for_accept);
                 picture_for_button.grab_focus();
+                if crate::should_fullscreen(offer_for_accept.kind) {
+                    window_for_accept.fullscreen();
+                    picture_for_button.grab_focus();
+                }
             });
             let app_for_reject = app.clone();
             let terminal_for_reject = terminal_sent.clone();
@@ -586,24 +661,14 @@ pub mod gtk_ui {
         frame_width: u32,
         frame_height: u32,
     ) -> Option<(f32, f32)> {
-        let widget_width = f64::from(picture.width());
-        let widget_height = f64::from(picture.height());
-        if widget_width <= 0.0 || widget_height <= 0.0 {
-            return None;
-        }
-        let scale =
-            (widget_width / f64::from(frame_width)).min(widget_height / f64::from(frame_height));
-        let drawn_width = f64::from(frame_width) * scale;
-        let drawn_height = f64::from(frame_height) * scale;
-        let left = (widget_width - drawn_width) / 2.0;
-        let top = (widget_height - drawn_height) / 2.0;
-        if x < left || y < top || x >= left + drawn_width || y >= top + drawn_height {
-            return None;
-        }
-        Some((
-            ((x - left) / drawn_width) as f32,
-            ((y - top) / drawn_height) as f32,
-        ))
+        crate::normalize_pointer(
+            x,
+            y,
+            f64::from(picture.width()),
+            f64::from(picture.height()),
+            frame_width,
+            frame_height,
+        )
     }
 
     fn linux_button_code(button: u32) -> Option<u32> {
@@ -632,8 +697,9 @@ mod tests {
 
     use super::{
         ViewerMessage, ViewerSession, ViewerState, WindowOffer, decoder_pipeline_arguments,
-        gtk_application_arguments, short_device_id,
+        gtk_application_arguments, normalize_pointer, short_device_id, should_fullscreen,
     };
+    use bridgeway_proto::CastKind;
 
     fn offer() -> WindowOffer {
         WindowOffer::new(
@@ -644,6 +710,39 @@ mod tests {
             1080,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn screen_offer_preserves_its_cast_kind() {
+        let offer = WindowOffer::new_with_kind(
+            "source-pc".to_string(),
+            "screen-1".to_string(),
+            CastKind::Screen,
+            "Bridgeway Second Screen".to_string(),
+            1920,
+            1080,
+        )
+        .unwrap();
+
+        assert_eq!(offer.kind, CastKind::Screen);
+        assert!(should_fullscreen(offer.kind));
+        assert!(!should_fullscreen(CastKind::Window));
+    }
+
+    #[test]
+    fn normalized_pointer_accounts_for_letterboxing() {
+        assert_eq!(
+            normalize_pointer(500.0, 250.0, 1000.0, 500.0, 1920, 1080),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(
+            normalize_pointer(10.0, 250.0, 1000.0, 500.0, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            normalize_pointer(f64::NAN, 250.0, 1000.0, 500.0, 1920, 1080),
+            None
+        );
     }
 
     #[test]
