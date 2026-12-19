@@ -176,7 +176,7 @@ pub mod gtk_ui {
                 activation_offer.height
             )));
             let picture = gtk4::Picture::new();
-            picture.set_content_fit(gtk4::ContentFit::Contain);
+            picture.set_keep_aspect_ratio(true);
             picture.set_focusable(true);
             picture.set_hexpand(true);
             picture.set_vexpand(true);
