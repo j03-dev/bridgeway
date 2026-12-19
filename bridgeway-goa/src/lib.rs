@@ -14,9 +14,11 @@ const GOA_ACCOUNTS_PATH: &str = "/org/gnome/OnlineAccounts";
 const OBJECT_MANAGER_IFACE: &str = "org.freedesktop.DBus.ObjectManager";
 const ACCOUNT_IFACE: &str = "org.gnome.OnlineAccounts.Account";
 const OAUTH2_IFACE: &str = "org.gnome.OnlineAccounts.OAuth2Based";
+const PASSWORD_IFACE: &str = "org.gnome.OnlineAccounts.PasswordBased";
+const FILES_IFACE: &str = "org.gnome.OnlineAccounts.Files";
 
 /// Provider preference order (highest priority first).
-const PROVIDER_PRIORITY: [&str; 3] = ["google", "nextcloud", "ms_graph"];
+const PROVIDER_PRIORITY: [&str; 4] = ["google", "nextcloud", "owncloud", "ms_graph"];
 
 /// A usable GOA account with its derived Bridgeway fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,20 @@ pub struct Account {
     pub attention_needed: bool,
     /// `SHA256("bridgeway-v1:" + provider_type + ":" + identity)` as lowercase hex.
     pub fingerprint: String,
+    /// WebDAV root exposed by GOA's `Files` interface (Nextcloud/ownCloud/WebDAV).
+    pub files_uri: Option<String>,
+    pub files_enabled: bool,
+    pub accept_ssl_errors: bool,
+    pub has_password: bool,
+    pub has_oauth2: bool,
+}
+
+/// An OAuth2 access token returned by GOA.
+#[derive(Debug, Clone)]
+pub struct AccessToken {
+    pub token: String,
+    /// Lifetime in seconds as reported by GOA.
+    pub expires_in: i32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,8 +85,8 @@ pub async fn active_account(conn: &Connection) -> Result<Option<Account>, GoaErr
 }
 
 /// Request an OAuth2 access token for the given account object path.
-/// Cloud trust sync (Phase 1.5) uses this; Phase 1 only needs the fingerprint.
-pub async fn access_token(conn: &Connection, object_path: &str) -> Result<String, GoaError> {
+/// Cloud trust sync (Phase 1.5) uses this for Google Drive.
+pub async fn access_token(conn: &Connection, object_path: &str) -> Result<AccessToken, GoaError> {
     let reply = conn
         .call_method(
             Some(GOA_SERVICE),
@@ -80,7 +96,23 @@ pub async fn access_token(conn: &Connection, object_path: &str) -> Result<String
             &(),
         )
         .await?;
-    Ok(reply.body().deserialize::<String>()?)
+    let (token, expires_in): (String, i32) = reply.body().deserialize()?;
+    Ok(AccessToken { token, expires_in })
+}
+
+/// Request the stored password/app-password for password-based accounts
+/// (Nextcloud/ownCloud/WebDAV). Used for WebDAV cloud trust sync.
+pub async fn password(conn: &Connection, object_path: &str) -> Result<String, GoaError> {
+    let reply = conn
+        .call_method(
+            Some(GOA_SERVICE),
+            object_path,
+            Some(PASSWORD_IFACE),
+            "GetPassword",
+            &(),
+        )
+        .await?;
+    Ok(reply.body().deserialize()?)
 }
 
 async fn managed_accounts(
@@ -116,6 +148,15 @@ fn parse_account(
         .map(|s| s.to_string())
         .unwrap_or_else(|_| identity.clone());
     let attention_needed = bool_prop(props, "AttentionNeeded").unwrap_or(false);
+    let files_enabled = !bool_prop(props, "FilesDisabled").unwrap_or(false);
+
+    let files = interfaces.get(FILES_IFACE);
+    let files_uri = files
+        .and_then(|props| string_prop(props, "Uri").ok())
+        .map(str::to_string);
+    let accept_ssl_errors = files
+        .and_then(|props| bool_prop(props, "AcceptSslErrors"))
+        .unwrap_or(false);
 
     Ok(Account {
         object_path: path.as_str().to_string(),
@@ -124,6 +165,11 @@ fn parse_account(
         identity,
         label,
         attention_needed,
+        files_uri,
+        files_enabled,
+        accept_ssl_errors,
+        has_password: interfaces.contains_key(PASSWORD_IFACE),
+        has_oauth2: interfaces.contains_key(OAUTH2_IFACE),
     })
 }
 

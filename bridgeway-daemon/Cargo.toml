@@ -11,6 +11,7 @@ bridgeway-proto.workspace = true
 bridgeway-goa.workspace = true
 bridgeway-identity.workspace = true
 bridgeway-net.workspace = true
+bridgeway-sync.workspace = true
 tokio.workspace = true
 zbus.workspace = true
 serde.workspace = true

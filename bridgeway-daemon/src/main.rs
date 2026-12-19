@@ -2,13 +2,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bridgeway_daemon::{BUS_NAME, Daemon, INTERFACE, OBJECT_PATH};
 use bridgeway_goa::{Account, active_account};
 use bridgeway_identity::{TrustStore, load_or_create_identity};
 use bridgeway_net::{Mesh, MeshConfig, MeshEvent};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use bridgeway_sync::SyncClient;
+use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tracing_subscriber::EnvFilter;
+
+const DEFAULT_SYNC_INTERVAL_SECS: u64 = 300;
 
 #[tokio::main]
 async fn main() {
@@ -31,6 +35,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let identity = load_or_create_identity().await?;
     let trust = Arc::new(Mutex::new(TrustStore::load().await?));
+    let sync = SyncClient::for_account(bus.clone(), &account)?.map(Arc::new);
+    if let Some(sync) = &sync {
+        tracing::info!("cloud trust sync enabled ({})", sync.backend_name());
+    }
+    let sync_notify = Arc::new(Notify::new());
 
     tracing::info!(
         "device {} ({}) cert fingerprint {}",
@@ -53,15 +62,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let peers = Arc::new(RwLock::new(HashMap::new()));
     let edges = Arc::new(Mutex::new(HashMap::new()));
+    if let Some(sync) = sync.clone() {
+        spawn_sync_loop(sync, trust.clone(), sync_notify.clone());
+    }
     let daemon = Daemon {
         account_available: true,
         account_provider: account.provider_type.clone(),
         account_identity: account.identity.clone(),
         account_label: account.label.clone(),
         account_fingerprint: account.fingerprint.clone(),
+        device_id: identity.device_id.clone(),
         peers: peers.clone(),
         edges: edges.clone(),
         trust,
+        sync,
+        sync_notify: sync_notify.clone(),
     };
 
     let conn = zbus::connection::Builder::session()
@@ -70,7 +85,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .await?;
 
-    spawn_mesh_events(event_rx, conn.clone(), peers);
+    spawn_mesh_events(event_rx, conn.clone(), peers, sync_notify);
 
     tracing::info!("serving {INTERFACE} on {OBJECT_PATH} as {BUS_NAME}");
     tracing::info!(
@@ -105,6 +120,11 @@ fn dev_account(reason: &str) -> Result<Account, Box<dyn std::error::Error>> {
             label: "Development account".to_string(),
             attention_needed: false,
             fingerprint,
+            files_uri: None,
+            files_enabled: false,
+            accept_ssl_errors: false,
+            has_password: false,
+            has_oauth2: false,
         });
     }
     Err(format!(
@@ -117,6 +137,7 @@ fn spawn_mesh_events(
     mut event_rx: mpsc::Receiver<MeshEvent>,
     conn: zbus::Connection,
     peers: Arc<RwLock<HashMap<String, bridgeway_net::PeerInfo>>>,
+    sync_notify: Arc<Notify>,
 ) {
     tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
@@ -133,6 +154,9 @@ fn spawn_mesh_events(
                         peer.online,
                         peer.nearby
                     );
+                    if peer.online {
+                        sync_notify.notify_one();
+                    }
                     if let Err(err) = conn
                         .emit_signal(
                             None::<&str>,
@@ -151,6 +175,40 @@ fn spawn_mesh_events(
                         tracing::warn!("failed to emit DeviceStatusChanged: {err}");
                     }
                 }
+            }
+        }
+    });
+}
+
+fn spawn_sync_loop(sync: Arc<SyncClient>, trust: Arc<Mutex<TrustStore>>, sync_notify: Arc<Notify>) {
+    tokio::spawn(async move {
+        let interval_secs = std::env::var("BRIDGEWAY_SYNC_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SYNC_INTERVAL_SECS)
+            .max(1);
+        let interval = Duration::from_secs(interval_secs);
+        loop {
+            match sync.sync(&trust).await {
+                Ok(report) => tracing::info!(
+                    backend = sync.backend_name(),
+                    devices = report.device_count,
+                    added = report.added,
+                    updated = report.updated,
+                    revoked = report.revoked,
+                    conflicts = report.conflicts,
+                    pushed = report.pushed,
+                    "cloud sync completed"
+                ),
+                Err(err) if err.is_permanent() => {
+                    tracing::warn!("cloud sync disabled: {err}");
+                    break;
+                }
+                Err(err) => tracing::warn!("cloud sync failed: {err}"),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = sync_notify.notified() => {}
             }
         }
     });

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use bridgeway_identity::TrustStore;
 use bridgeway_net::PeerInfo;
-use tokio::sync::{Mutex, RwLock};
+use bridgeway_sync::SyncClient;
+use tokio::sync::{Mutex, Notify, RwLock};
 use zbus::interface;
 
 pub const BUS_NAME: &str = "org.bridgeway.Daemon1";
@@ -23,9 +24,12 @@ pub struct Daemon {
     pub account_identity: String,
     pub account_label: String,
     pub account_fingerprint: String,
+    pub device_id: String,
     pub peers: Arc<RwLock<HashMap<String, PeerInfo>>>,
     pub edges: Arc<Mutex<HashMap<String, String>>>,
     pub trust: Arc<Mutex<TrustStore>>,
+    pub sync: Option<Arc<SyncClient>>,
+    pub sync_notify: Arc<Notify>,
 }
 
 #[interface(name = "org.bridgeway.Daemon1")]
@@ -39,10 +43,30 @@ impl Daemon {
         )
     }
 
-    /// Phase 1: returns the number of locally trusted devices. Cloud sync is
-    /// implemented in Phase 1.5.
-    async fn sync_account_devices(&self) -> u32 {
-        self.trust.lock().await.devices().len() as u32
+    /// Fetch, merge and push `trusted-devices.json` in the account's cloud
+    /// folder, then return the number of trusted devices. Without a cloud
+    /// backend (development account), returns the local trust count.
+    async fn sync_account_devices(&self) -> zbus::fdo::Result<u32> {
+        if let Some(sync) = &self.sync {
+            let report = sync
+                .sync(&self.trust)
+                .await
+                .map_err(|err| zbus::fdo::Error::Failed(format!("cloud sync failed: {err}")))?;
+            tracing::info!(
+                backend = sync.backend_name(),
+                devices = report.device_count,
+                added = report.added,
+                updated = report.updated,
+                revoked = report.revoked,
+                conflicts = report.conflicts,
+                local_changed = report.local_changed,
+                pushed = report.pushed,
+                "cloud sync completed"
+            );
+            Ok(report.device_count as u32)
+        } else {
+            Ok(self.trust.lock().await.devices().len() as u32)
+        }
     }
 
     /// Returns `(device_id, name, is_online, is_nearby, assigned_edge)` rows.
@@ -57,6 +81,7 @@ impl Daemon {
             .map(|device| device.device_id.clone())
             .collect();
         ids.extend(peers.keys().cloned());
+        ids.remove(&self.device_id);
 
         let mut rows: Vec<(String, String, bool, bool, String)> = ids
             .into_iter()
@@ -103,6 +128,8 @@ impl Daemon {
                 .save()
                 .await
                 .map_err(|e| zbus::fdo::Error::Failed(format!("cannot save trust store: {e}")))?;
+            drop(trust);
+            self.sync_notify.notify_one();
         }
         Ok(removed)
     }

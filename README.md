@@ -10,9 +10,10 @@ with the goal of Handoff/AirDrop-like behavior:
 - Screen mirroring / extended display
 - Cross-screen cursor and keyboard (Universal Control)
 
-**Status: early Phase 1.** Identity, discovery, TOFU trust and the QUIC mesh
-work. Clipboard, file transfer, casting and desktop UI are not implemented
-yet. See [Roadmap](#roadmap).
+**Status: Phase 1 + Phase 1.5 cloud trust sync.** Identity, discovery, TOFU
+trust, the QUIC mesh and cloud sync of `trusted-devices.json` work (with
+backend caveats below). Clipboard, file transfer, casting and desktop UI are
+not implemented yet. See [Roadmap](#roadmap).
 
 ## Current status
 
@@ -25,8 +26,8 @@ yet. See [Roadmap](#roadmap).
 | Rotating HMAC beacon advertised over mDNS | ✅ Implemented |
 | QUIC/mTLS mesh with certificate fingerprint check | ✅ Implemented |
 | Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods |
-| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke` |
-| Cloud sync of `trusted-devices.json` | ⏳ Phase 1.5 (stubbed) |
+| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync` |
+| Cloud sync of `trusted-devices.json` | ✅ Google Drive (when GOA grants Drive scope) / Nextcloud/ownCloud/WebDAV |
 | Clipboard, file/image transfer | ⏳ Phase 2 |
 | GNOME Shell Quick Settings, edge drop zones, Nautilus menu | ⏳ Phase 3 |
 | Window/screen cast, GTK4 viewer | ⏳ Phase 4 |
@@ -36,8 +37,8 @@ yet. See [Roadmap](#roadmap).
 
 - **Account**: Bridgeway reads accounts from `org.gnome.OnlineAccounts` over
   the session D-Bus and selects the active primary account (`AttentionNeeded`
-  false; provider priority `google`, `nextcloud`, `ms_graph`). No custom auth
-  server, password or PIN is used.
+  false; provider priority `google`, `nextcloud`, `owncloud`, `ms_graph`). No
+  custom auth server, password or PIN is used.
 - **Account fingerprint**: `SHA256("bridgeway-v1:" + provider_type + ":" +
   identity)`, where `identity` is the immutable provider user ID.
 - **Device identity**: on first start a self-signed Ed25519 X.509 certificate
@@ -56,7 +57,27 @@ yet. See [Roadmap](#roadmap).
 - **Trust**: after the handshake, the peer certificate is pinned by its
   SHA-256 fingerprint. On first contact (TOFU) the device is added to
   `trusted-devices.json`; later changes of certificate for a known device ID
-  are rejected. Revocation removes the local trust entry.
+  are rejected. Revocation removes the local trust entry and records a
+  tombstone so the deletion propagates, blocks re-trust and cannot be undone
+  by stale entries.
+- **Cloud trust sync**: the daemon merges `trusted-devices.json` with the
+  account's cloud copy at startup, after peer/revocation changes, then every
+  300 seconds (`BRIDGEWAY_SYNC_INTERVAL_SECS`), and on demand via
+  `bridgewayctl sync` / `SyncAccountDevices`. Cloud backends:
+  - **Google Drive** private `appDataFolder` using GOA's OAuth2 token. This
+    requires GOA built with `google_files` and a token carrying Drive scope;
+    upstream GOA defaults `google_files=false`, so on such systems sync
+    reports a clear warning and falls back to local-only trust.
+  - **Nextcloud / ownCloud / WebDAV** account from GOA at
+    `<webdav-root>/Bridgeway/trusted-devices.json` using the account password.
+  - Any WebDAV server via `BRIDGEWAY_SYNC_URL` (plus
+    `BRIDGEWAY_SYNC_USER`, `BRIDGEWAY_SYNC_PASSWORD`, optional
+    `BRIDGEWAY_SYNC_INSECURE=true`), useful for tests or as a fallback when
+    GOA lacks Google Drive scope.
+  Merge rules: revocations/tombstones always win; devices are keyed by
+  `device_id`; a certificate-fingerprint conflict keeps the local pinned
+  entry and logs a warning; same-fingerprint entries keep the highest
+  `last_seen`.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
   bidirectional control stream (`bridgeway-proto`).
 
@@ -116,6 +137,7 @@ In another terminal:
 ./target/release/bridgewayctl status
 ./target/release/bridgewayctl devices
 ./target/release/bridgewayctl revoke <device_id>
+./target/release/bridgewayctl sync
 ```
 
 Example `status` output once two PCs are connected:
@@ -130,8 +152,9 @@ Local data files (under `${XDG_DATA_HOME:-~/.local/share}/bridgeway/`):
 
 - `device_identity.json` — certificate and key when keyring is unavailable
   (mode `0600`)
-- `trusted-devices.json` — TOFU trust cache with entries
-  `{ device_id, hostname, sha256_cert_fingerprint, last_seen }`
+- `trusted-devices.json` — TOFU trust cache document:
+  `{ version, devices: [{ device_id, hostname, sha256_cert_fingerprint, last_seen }], revoked: [{ device_id, revoked_at }] }`.
+  The legacy plain-array device format is still accepted on load.
 
 ## Local D-Bus API
 
@@ -150,7 +173,7 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | Method | Signature | Notes |
 | --- | --- | --- |
 | `GetActiveAccount` | `() -> (bss)` | `(available, provider_type, account_fingerprint)` |
-| `SyncAccountDevices` | `() -> u` | Phase 1: returns local trust count; cloud sync in Phase 1.5 |
+| `SyncAccountDevices` | `() -> u` | Fetch/merge/push cloud trust cache; returns trusted device count. Returns a D-Bus error when cloud sync fails (e.g. GOA token lacks Google Drive scope). Without a cloud backend, returns local count |
 | `GetAccountDevices` | `() -> a(ssbbs)` | `(device_id, name, is_online, is_nearby, assigned_edge)` |
 | `SetDeviceEdge` | `(ss)` | `device_id`, one of `left`, `right`, `top`, `bottom`, `none` |
 | `RevokeDevice` | `(s) -> b` | Remove a device from local trust store |
@@ -175,6 +198,7 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `bridgeway-goa` | GOA account discovery and fingerprint over session D-Bus |
 | `bridgeway-identity` | Ed25519 identity, key storage, beacon HMAC, TOFU trust store |
 | `bridgeway-net` | mDNS discovery and QUIC/mTLS mesh |
+| `bridgeway-sync` | Cloud `trusted-devices.json` sync (Google Drive, WebDAV/Nextcloud) and merge rules |
 | `bridgeway-daemon` | `bridgewayd` daemon, D-Bus interface and `bridgewayctl` CLI |
 
 Planned crates for later phases: `bridgeway-clipboard`, `bridgeway-media`,
@@ -193,6 +217,13 @@ by default because it needs multicast DNS:
 
 ```bash
 cargo test -p bridgeway-net --test mesh -- --ignored --nocapture
+```
+
+The cloud sync crate runs its own mock WebDAV test (merge, push, revocation
+propagation, MKCOL/PUT):
+
+```bash
+cargo test -p bridgeway-sync
 ```
 
 A quick D-Bus smoke test in an isolated session (with the development
@@ -220,8 +251,9 @@ dbus-run-session -- bash -lc '
 5. After a few seconds, `bridgewayctl status` on each PC should list the other
    with `online=true nearby=true`. `trusted-devices.json` gains the peer on
    first contact.
-6. `bridgewayctl revoke <device_id>` removes local trust. Cloud propagation of
-   revocations is not implemented yet (Phase 1.5).
+6. `bridgewayctl revoke <device_id>` removes local trust and triggers a cloud
+   sync when a backend is available, so other PCs receive the revocation
+   tombstone on their next sync. Without cloud sync, revocation stays local.
 
 Running two `bridgewayd` instances on the same PC is not useful: they derive
 the same `device_id` from `/etc/machine-id` and ignore each other.
@@ -230,10 +262,10 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
 
 1. **Phase 1** — GOA identity + zero-touch QUIC mesh, niri-first via D-Bus +
    CLI. **Current state.**
-2. **Phase 1.5** — Cloud sync of `trusted-devices.json` using the GOA OAuth2
-   token (Google Drive `appDataFolder` or Nextcloud
-   `/Bridgeway/trusted-devices.json`), revocation propagation, conflict
-   handling.
+2. **Phase 1.5** — Cloud sync of `trusted-devices.json` (Google Drive
+   `appDataFolder`, Nextcloud `/Bridgeway/trusted-devices.json`, WebDAV
+   override), revocation tombstones and conflict handling. **Implemented;**
+   Google Drive requires a GOA build with `google_files` enabled.
 3. **Phase 2** — Universal Clipboard (portal offers, lazy payload fetch) and
    file/image drop with auto-open: **mpv preferred for video**, Loupe for
    images, Totem fallback.
@@ -248,8 +280,13 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
 
 - This is a foundation, not yet an AirDrop/Handoff replacement: no clipboard,
   file transfer, casting, or desktop UI.
-- Cloud `trusted-devices.json` is a central trust cache; it is not synced yet,
-  and revocation is currently local only.
+- Cloud `trusted-devices.json` is a central trust cache, not an authentication
+  authority. Google Drive sync depends on GOA being built with `google_files`
+  (disabled by default upstream; e.g. Fedora's GOA 3.58 lacks Drive scope). In
+  that case sync reports the missing scope and the daemon continues with
+  local-only trust; use a Nextcloud/WebDAV account or `BRIDGEWAY_SYNC_URL` as
+  the backend instead. Offline concurrent pushes converge through merge on the
+  next sync, using last-writer `last_seen` and sticky revocation tombstones.
 - GNOME Shell extensions and Quick Settings are not implemented; the primary
   target is niri via D-Bus + CLI.
 - The first run may wait up to a couple of seconds for GNOME Keyring service

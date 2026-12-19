@@ -4,6 +4,7 @@
 //! key goes to GNOME Keyring when available, and to a `0600` file otherwise so
 //! the daemon also works on niri (no keyring daemon running).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,6 +42,58 @@ pub struct TrustedDevice {
     pub hostname: String,
     pub sha256_cert_fingerprint: String,
     pub last_seen: u64,
+}
+
+/// Explicit revocation marker, retained so it can propagate through sync.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Revocation {
+    pub device_id: String,
+    pub revoked_at: u64,
+}
+
+/// Cloud/local trust registry document. The `devices` entries keep the
+/// documented `{ device_id, hostname, sha256_cert_fingerprint, last_seen }`
+/// shape; `revoked` carries tombstones so deletion wins over stale peers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustDocument {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub devices: Vec<TrustedDevice>,
+    #[serde(default)]
+    pub revoked: Vec<Revocation>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+impl Default for TrustDocument {
+    fn default() -> Self {
+        Self {
+            version: default_schema_version(),
+            devices: Vec::new(),
+            revoked: Vec::new(),
+        }
+    }
+}
+
+/// Result of merging a remote trust document into the local store.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MergeStats {
+    pub added: usize,
+    pub updated: usize,
+    pub revoked: usize,
+    pub conflicts: usize,
+    pub changed: bool,
+}
+
+/// Outcome of TOFU trust on a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustOutcome {
+    Added,
+    Updated,
+    RejectedRevoked,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -252,6 +305,7 @@ pub fn beacon_is_valid(token: &str, account_fingerprint: &str) -> bool {
 pub struct TrustStore {
     path: PathBuf,
     devices: Vec<TrustedDevice>,
+    revoked: Vec<Revocation>,
 }
 
 impl TrustStore {
@@ -260,21 +314,55 @@ impl TrustStore {
         Self {
             path,
             devices: Vec::new(),
+            revoked: Vec::new(),
+        }
+    }
+
+    /// Build a store from an explicit document (tests and migration).
+    pub fn with_document(path: PathBuf, document: TrustDocument) -> Self {
+        Self {
+            path,
+            devices: document.devices,
+            revoked: document.revoked,
         }
     }
 
     pub async fn load() -> Result<Self, IdentityError> {
         let path = data_dir()?.join(TRUST_FILE);
-        let devices = match fs::read_to_string(&path).await {
-            Ok(json) => serde_json::from_str(&json)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let contents = match fs::read_to_string(&path).await {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::with_path(path));
+            }
             Err(err) => return Err(err.into()),
         };
-        Ok(Self { path, devices })
+        let document: TrustDocument = if contents.trim_start().starts_with('[') {
+            // Backward compatibility with the Phase 1 plain array format.
+            TrustDocument {
+                devices: serde_json::from_str(&contents)?,
+                ..TrustDocument::default()
+            }
+        } else {
+            serde_json::from_str(&contents)?
+        };
+        Ok(Self::with_document(path, document))
     }
 
     pub fn devices(&self) -> &[TrustedDevice] {
         &self.devices
+    }
+
+    pub fn revocations(&self) -> &[Revocation] {
+        &self.revoked
+    }
+
+    /// Full document used for local persistence and cloud sync.
+    pub fn document(&self) -> TrustDocument {
+        TrustDocument {
+            version: default_schema_version(),
+            devices: self.devices.clone(),
+            revoked: self.revoked.clone(),
+        }
     }
 
     pub fn is_trusted(&self, cert_fingerprint: &str) -> bool {
@@ -283,13 +371,22 @@ impl TrustStore {
             .any(|device| device.sha256_cert_fingerprint == cert_fingerprint)
     }
 
-    /// Trust on first use: insert or refresh a device, returning `true` if new.
+    pub fn is_revoked(&self, device_id: &str) -> bool {
+        self.revoked
+            .iter()
+            .any(|entry| entry.device_id == device_id)
+    }
+
+    /// Trust on first use: insert or refresh a device.
     pub fn trust(
         &mut self,
         device_id: &str,
         hostname: &str,
         cert_fingerprint: &str,
-    ) -> Result<bool, IdentityError> {
+    ) -> Result<TrustOutcome, IdentityError> {
+        if self.is_revoked(device_id) {
+            return Ok(TrustOutcome::RejectedRevoked);
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -302,7 +399,7 @@ impl TrustStore {
             existing.device_id = device_id.to_string();
             existing.hostname = hostname.to_string();
             existing.last_seen = now;
-            return Ok(false);
+            return Ok(TrustOutcome::Updated);
         }
         self.devices.push(TrustedDevice {
             device_id: device_id.to_string(),
@@ -310,22 +407,132 @@ impl TrustStore {
             sha256_cert_fingerprint: cert_fingerprint.to_string(),
             last_seen: now,
         });
-        Ok(true)
+        Ok(TrustOutcome::Added)
     }
 
-    /// Explicit revocation: remove a device by ID, returning `true` if removed.
+    /// Explicit revocation: remove a device by ID and retain a tombstone.
     pub fn revoke(&mut self, device_id: &str) -> bool {
         let before = self.devices.len();
         self.devices.retain(|device| device.device_id != device_id);
-        before != self.devices.len()
+        if before == self.devices.len() {
+            return false;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        match self
+            .revoked
+            .iter_mut()
+            .find(|entry| entry.device_id == device_id)
+        {
+            Some(existing) => existing.revoked_at = existing.revoked_at.max(now),
+            None => self.revoked.push(Revocation {
+                device_id: device_id.to_string(),
+                revoked_at: now,
+            }),
+        }
+        true
+    }
+
+    /// Merge a remote trust document into this store.
+    ///
+    /// Conflict rules:
+    /// - revocations are sticky and always win over device entries;
+    /// - devices are keyed by `device_id`; a certificate fingerprint mismatch
+    ///   is reported as a conflict and the local (already-trusted) entry wins;
+    /// - same fingerprint entries keep the highest `last_seen`.
+    pub fn merge_remote(&mut self, remote: &TrustDocument) -> MergeStats {
+        let mut stats = MergeStats::default();
+
+        for revocation in &remote.revoked {
+            match self
+                .revoked
+                .iter_mut()
+                .find(|entry| entry.device_id == revocation.device_id)
+            {
+                Some(existing) if revocation.revoked_at > existing.revoked_at => {
+                    existing.revoked_at = revocation.revoked_at;
+                    stats.changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    self.revoked.push(revocation.clone());
+                    stats.changed = true;
+                }
+            }
+        }
+
+        let revoked_ids: HashSet<&str> = self
+            .revoked
+            .iter()
+            .map(|entry| entry.device_id.as_str())
+            .collect();
+        let before = self.devices.len();
+        self.devices
+            .retain(|device| !revoked_ids.contains(device.device_id.as_str()));
+        let removed = before - self.devices.len();
+        if removed > 0 {
+            stats.revoked += removed;
+            stats.changed = true;
+        }
+
+        for device in &remote.devices {
+            if revoked_ids.contains(device.device_id.as_str()) {
+                continue;
+            }
+            if let Some(local) = self
+                .devices
+                .iter_mut()
+                .find(|entry| entry.device_id == device.device_id)
+            {
+                if local.sha256_cert_fingerprint != device.sha256_cert_fingerprint {
+                    stats.conflicts += 1;
+                    tracing::warn!(
+                        "trust conflict for device {}: keeping local certificate fingerprint",
+                        device.device_id
+                    );
+                    continue;
+                }
+                if device.last_seen > local.last_seen {
+                    local.hostname = device.hostname.clone();
+                    local.last_seen = device.last_seen;
+                    stats.updated += 1;
+                    stats.changed = true;
+                } else if local.hostname.is_empty() && !device.hostname.is_empty() {
+                    local.hostname = device.hostname.clone();
+                    stats.updated += 1;
+                    stats.changed = true;
+                }
+            } else if self
+                .devices
+                .iter()
+                .any(|entry| entry.sha256_cert_fingerprint == device.sha256_cert_fingerprint)
+            {
+                stats.conflicts += 1;
+                tracing::warn!(
+                    "trust conflict for device {}: certificate already trusted under another ID",
+                    device.device_id
+                );
+            } else {
+                self.devices.push(device.clone());
+                stats.added += 1;
+                stats.changed = true;
+            }
+        }
+
+        stats
     }
 
     pub async fn save(&self) -> Result<(), IdentityError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).await?;
         }
-        let json = serde_json::to_string_pretty(&self.devices)?;
-        fs::write(&self.path, json).await?;
+        let document = self.document();
+        let json = serde_json::to_string_pretty(&document)?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, json).await?;
+        fs::rename(&tmp, &self.path).await?;
         Ok(())
     }
 }
@@ -383,12 +590,117 @@ mod tests {
         let mut store = TrustStore {
             path: PathBuf::from("/tmp/bridgeway-test-trust.json"),
             devices: Vec::new(),
+            revoked: Vec::new(),
         };
         assert!(!store.is_trusted("ff"));
-        assert!(store.trust("dev-a", "laptop-a", "ff").unwrap());
+        assert_eq!(
+            store.trust("dev-a", "laptop-a", "ff").unwrap(),
+            TrustOutcome::Added
+        );
         assert!(store.is_trusted("ff"));
-        assert!(!store.trust("dev-a", "laptop-a", "ff").unwrap());
+        assert_eq!(
+            store.trust("dev-a", "laptop-a", "ff").unwrap(),
+            TrustOutcome::Updated
+        );
         assert!(store.revoke("dev-a"));
         assert!(!store.is_trusted("ff"));
+        assert!(store.is_revoked("dev-a"));
+        assert_eq!(
+            store.trust("dev-a", "laptop-a", "ff").unwrap(),
+            TrustOutcome::RejectedRevoked
+        );
+        assert!(!store.is_trusted("ff"));
+        assert!(!store.revoke("unknown"));
+    }
+
+    #[test]
+    fn merge_unions_devices_and_propagates_revocations() {
+        let mut store = TrustStore::with_path(PathBuf::from("/tmp/bridgeway-merge-test.json"));
+        assert_eq!(
+            store.trust("dev-a", "laptop-a", "aa").unwrap(),
+            TrustOutcome::Added
+        );
+
+        let remote = TrustDocument {
+            version: 1,
+            devices: vec![
+                TrustedDevice {
+                    device_id: "dev-b".into(),
+                    hostname: "laptop-b".into(),
+                    sha256_cert_fingerprint: "bb".into(),
+                    last_seen: 200,
+                },
+                TrustedDevice {
+                    device_id: "dev-a".into(),
+                    hostname: "laptop-a-renamed".into(),
+                    sha256_cert_fingerprint: "aa".into(),
+                    last_seen: u64::MAX,
+                },
+            ],
+            revoked: vec![Revocation {
+                device_id: "dev-c".into(),
+                revoked_at: 150,
+            }],
+        };
+        let stats = store.merge_remote(&remote);
+        assert_eq!(stats.added, 1);
+        assert_eq!(stats.updated, 1);
+        assert_eq!(stats.conflicts, 0);
+        assert!(stats.changed);
+        assert_eq!(store.devices().len(), 2);
+        assert_eq!(store.devices()[0].hostname, "laptop-a-renamed");
+        assert!(store.is_revoked("dev-c"));
+
+        // Revocation tombstone wins over a stale device entry and blocks retrust.
+        let mut store = TrustStore::with_path(PathBuf::from("/tmp/bridgeway-merge-test.json"));
+        store.trust("dev-a", "laptop-a", "aa").unwrap();
+        store.revoke("dev-a");
+        let stale = TrustDocument {
+            version: 1,
+            devices: vec![TrustedDevice {
+                device_id: "dev-a".into(),
+                hostname: "laptop-a".into(),
+                sha256_cert_fingerprint: "aa".into(),
+                last_seen: u64::MAX,
+            }],
+            revoked: Vec::new(),
+        };
+        let stats = store.merge_remote(&stale);
+        assert_eq!(stats.revoked, 0);
+        assert!(!store.is_trusted("aa"));
+        assert!(store.is_revoked("dev-a"));
+
+        // Conflicting certificate for an existing device ID keeps the local pin.
+        let mut store = TrustStore::with_path(PathBuf::from("/tmp/bridgeway-merge-test.json"));
+        store.trust("dev-a", "laptop-a", "aa").unwrap();
+        let conflicting = TrustDocument {
+            version: 1,
+            devices: vec![TrustedDevice {
+                device_id: "dev-a".into(),
+                hostname: "evil".into(),
+                sha256_cert_fingerprint: "cc".into(),
+                last_seen: u64::MAX,
+            }],
+            revoked: Vec::new(),
+        };
+        let stats = store.merge_remote(&conflicting);
+        assert_eq!(stats.conflicts, 1);
+        assert_eq!(store.devices().len(), 1);
+        assert_eq!(store.devices()[0].sha256_cert_fingerprint, "aa");
+    }
+
+    #[test]
+    fn trust_document_roundtrip_and_legacy_array() {
+        let legacy: Vec<TrustedDevice> = serde_json::from_str(
+            r#"[{"device_id":"dev-a","hostname":"a","sha256_cert_fingerprint":"aa","last_seen":1}]"#,
+        )
+        .unwrap();
+        let doc = TrustDocument {
+            devices: legacy,
+            ..TrustDocument::default()
+        };
+        let json = serde_json::to_string(&doc).unwrap();
+        let parsed: TrustDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, doc);
     }
 }

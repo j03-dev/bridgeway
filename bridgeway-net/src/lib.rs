@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridgeway_identity::{
-    DeviceIdentity, TrustStore, beacon_is_valid, beacon_token, cert_fingerprint, unix_minute,
+    DeviceIdentity, TrustOutcome, TrustStore, beacon_is_valid, beacon_token, cert_fingerprint,
+    unix_minute,
 };
 use bridgeway_proto::{Frame, capabilities, read_frame, write_frame};
 use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -444,6 +445,12 @@ async fn handle_connection(
 
     {
         let mut trust = config.trust.lock().await;
+        if trust.is_revoked(&device_id) {
+            conn.close(quinn::VarInt::from_u32(1), b"device revoked");
+            return Err(NetError::Config(format!(
+                "device {device_id} is explicitly revoked"
+            )));
+        }
         let conflicting = trust
             .devices()
             .iter()
@@ -454,9 +461,17 @@ async fn handle_connection(
                 "certificate changed for already-trusted device {device_id}"
             )));
         }
-        let is_new = trust.trust(&device_id, &hostname, &peer_fp)?;
-        if is_new {
-            tracing::info!("TOFU: trusting new device {device_id} ({hostname})");
+        match trust.trust(&device_id, &hostname, &peer_fp)? {
+            TrustOutcome::Added => {
+                tracing::info!("TOFU: trusting new device {device_id} ({hostname})");
+            }
+            TrustOutcome::Updated => {}
+            TrustOutcome::RejectedRevoked => {
+                conn.close(quinn::VarInt::from_u32(1), b"device revoked");
+                return Err(NetError::Config(format!(
+                    "device {device_id} is explicitly revoked"
+                )));
+            }
         }
         trust.save().await?;
     }

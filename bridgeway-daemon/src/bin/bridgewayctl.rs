@@ -19,6 +19,8 @@ enum Command {
     Devices,
     /// Revoke a trusted device by ID.
     Revoke { device_id: String },
+    /// Sync the trusted-devices cache with the account cloud folder.
+    Sync,
 }
 
 #[tokio::main]
@@ -58,6 +60,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("device {device_id} was not trusted");
             }
+        }
+        Command::Sync => {
+            let reply = proxy.call_method("SyncAccountDevices", &()).await?;
+            let count: u32 = reply.body().deserialize()?;
+            println!("synced: {count} trusted device(s)");
         }
     }
     Ok(())

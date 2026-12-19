@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Workspace state and boundaries
-- This is the Bridgeway workspace at `/home/manohy/Projects/bridgeway`. It is a Rust workspace with `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-daemon` (`bridgewayd` + `bridgewayctl`).
+- This is the Bridgeway workspace at `/home/manohy/Projects/bridgeway`. It is a Rust workspace with `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-sync`, `bridgeway-daemon` (`bridgewayd` + `bridgewayctl`).
 - Verified commands from this workspace: `cargo check --workspace --all-targets`, `cargo test --workspace`, and the mDNS/QUIC integration test `cargo test -p bridgeway-net --test mesh -- --ignored`.
 - `bridgewayd` uses `BRIDGEWAY_DEV_ACCOUNT_FINGERPRINT` as a dev-only fallback when GOA is unavailable; do not treat it as production auth.
 - Keep all changes inside this directory. Do not scaffold into sibling project directories or the parent workspace.
@@ -27,9 +27,10 @@
 - Select active primary account: `AttentionNeeded == false`, prioritize `google`, `nextcloud`, `ms_graph`.
 - Fingerprint: `SHA256("bridgeway-v1:" + provider_type + ":" + identity)`, where `identity` is the immutable provider user ID.
 - Generate a self-signed Ed25519 X.509 cert on first start (`rcgen`); store private key in GNOME Keyring via `oo7`/`org.freedesktop.secrets`, with the restricted-file fallback described above.
-- Use `org.gnome.OnlineAccounts.OAuth2Based.GetAccessToken()` to sync `trusted-devices.json` in the account's private app folder (Google Drive `appDataFolder` or Nextcloud `/Bridgeway/trusted-devices.json`).
-- Entry shape: `{ device_id, hostname, sha256_cert_fingerprint, last_seen }`. Cache locally in `~/.local/share/bridgeway/` for offline LAN discovery.
-- Trust policy (resolved): **TOFU + explicit revocation**. A brand-new device is trusted on first contact and recorded in `trusted-devices.json`; the user can revoke it by removing the entry (CLI/D-Bus action to be added). The cloud file is a trust cache, not a central authentication authority. On GNOME Shell, surface a visible indicator; on niri, use logs + `bridgewayctl status`.
+- Use `org.gnome.OnlineAccounts.OAuth2Based.GetAccessToken()` (signature `si`: token + expires_in) for Google Drive `appDataFolder`, and `PasswordBased.GetPassword()` + `Files.Uri` for Nextcloud/ownCloud/WebDAV `/Bridgeway/trusted-devices.json`.
+- Upstream GOA `google_files` meson option defaults to false; Fedora GOA 3.58 exposes no Drive scope/Files interface, so Google Drive sync returns a clear `InsufficientScope` warning and local-only trust continues. Use a Nextcloud/WebDAV account or the `BRIDGEWAY_SYNC_URL` WebDAV override for working cloud sync.
+- Entry shape: `{ device_id, hostname, sha256_cert_fingerprint, last_seen }`. Cache locally in `~/.local/share/bridgeway/` for offline LAN discovery. The persisted/synced document is `{ version, devices, revoked: [{ device_id, revoked_at }] }`; legacy plain-array JSON is still accepted on load.
+- Trust policy (resolved): **TOFU + explicit revocation**. A brand-new device is trusted on first contact and recorded in `trusted-devices.json`; revocation removes the device, writes a tombstone, blocks re-trust and propagates through sync. The cloud file is a trust cache, not a central authentication authority. Merge rules: tombstones always win, devices keyed by `device_id`, fingerprint conflict keeps local pin, max `last_seen` wins. On GNOME Shell, surface a visible indicator; on niri, use logs + `bridgewayctl status`.
 
 ## Discovery and transport
 - Beacon: `HMAC-SHA256(account_fingerprint, unix_minute)`, rotated every 60s.
@@ -55,7 +56,7 @@
 - Unidirectional data streams: `FileStreamHeader { transfer_id, filename, mime_type, total_bytes, auto_open }`, `ClipboardPayloadHeader { offer_id, mime_type, total_bytes }`, `MediaStreamHeader { session_id, codec }`, followed by raw/zstd chunks or RTP/NAL packets.
 
 ## Planned workspace layout and stack
-- Rust crates: `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-daemon`, `bridgeway-clipboard`, `bridgeway-media`, `bridgeway-viewer`. Phase 1 currently contains the first five plus the `bridgewayctl` CLI binary; the others are later phases.
+- Rust crates: `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-sync`, `bridgeway-daemon`, `bridgeway-clipboard`, `bridgeway-media`, `bridgeway-viewer`. Currently contains the first six plus the `bridgewayctl` CLI binary; the others are later phases.
 - Desktop integrations: GJS GNOME Shell extension, Nautilus extension, CLI.
 - Key deps: `tokio`, `quinn`, `rustls`, `rcgen`, `mdns-sd`, `reqwest`, `zbus`, `oo7`, `hmac`, `sha2`, `zstd`, `ashpd`, `reis`, `pipewire`, `gstreamer`, `gstreamer-app`, `gtk4`.
 - Shell UI must show active GOA account, online/nearby PCs, and edge assignments with glowing drop zones; this is optional on niri, where the CLI must expose the same state.
@@ -80,11 +81,11 @@
 - Trust: TOFU + explicit revocation; cloud `trusted-devices.json` is a cache, not an approval server.
 - Media auto-open: **mpv preferred for video**, Loupe for images, Totem as fallback (user: "ok une mpv ça serait bien ... bien sur").
 - Environment: niri first, GNOME optional/basculable; no hard portal version floor yet, degrade gracefully.
-- Phase 1 scaffold is in place: GOA fingerprint, Ed25519 identity + keyring/file fallback, TOFU trust store, mDNS beacon, QUIC/mTLS mesh, `org.bridgeway.Daemon1` D-Bus API and `bridgewayctl` (`status`, `devices`, `revoke`). The ignored local mesh integration test passes (`cargo test -p bridgeway-net --test mesh -- --ignored`).
+- Phase 1 scaffold is in place: GOA fingerprint, Ed25519 identity + keyring/file fallback, TOFU trust store, mDNS beacon, QUIC/mTLS mesh, `org.bridgeway.Daemon1` D-Bus API and `bridgewayctl` (`status`, `devices`, `revoke`, `sync`). The ignored local mesh integration test passes (`cargo test -p bridgeway-net --test mesh -- --ignored`).
+- Phase 1.5 cloud sync implemented in `bridgeway-sync`: Google Drive `appDataFolder` client, Nextcloud/ownCloud/WebDAV backend, `BRIDGEWAY_SYNC_URL` override, tombstones/merge rules, daemon periodic/after-change sync (`BRIDGEWAY_SYNC_INTERVAL_SECS`, default 300), `SyncAccountDevices` D-Bus method and `bridgewayctl sync`. Mock WebDAV test passes (`cargo test -p bridgeway-sync`); live override sync verified on this machine.
 
 ## Remaining open questions
-- Cloud sync backend details (Google `appDataFolder` vs Nextcloud `/Bridgeway/trusted-devices.json`) and offline conflict resolution.
+- Live Google Drive sync validation requires a GOA build with `google_files` enabled and Drive OAuth scope (unavailable on Fedora GOA 3.58). Offline concurrent pushes converge via merge/tombstones but there is no server-side CAS on WebDAV/Drive uploads.
 - Exact GNOME/portal versions and a strict fallback matrix once niri works.
 - Virtual monitor approach (DRM/KMS, virtio, evdi) and whether extended display stays experimental.
 - GNOME Shell extension timeline and the exact niri equivalent for edge zones/keybindings.
-- Cloud sync (`GetAccessToken` → Google/Nextcloud) is stubbed via `SyncAccountDevices` returning the local trust count; real sync and conflict handling remain for Phase 1.5.
