@@ -59,6 +59,11 @@ pub enum ViewerMessage {
     },
 }
 
+#[cfg(any(feature = "gtk-ui", test))]
+fn gtk_application_arguments(arguments: impl IntoIterator<Item = String>) -> Vec<String> {
+    arguments.into_iter().take(1).collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerState {
     AwaitingDecision,
@@ -145,14 +150,16 @@ pub mod gtk_ui {
     use crate::{ViewerMessage, WindowOffer};
 
     pub fn run(offer: WindowOffer) -> Result<(), String> {
-        let decoder = choose_decoder()?;
-        let (mut child, stdout) = start_decoder(&offer, decoder)?;
         let frame_size = (offer.width as usize)
             .checked_mul(offer.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or_else(|| "window dimensions overflow the decoded frame size".to_string())?;
         let (frame_tx, frame_rx) = mpsc::sync_channel(1);
-        let frame_thread = std::thread::spawn(move || read_frames(stdout, frame_size, frame_tx));
+        let frame_tx = Rc::new(RefCell::new(Some(frame_tx)));
+        let decoder_child = Rc::new(RefCell::new(None));
+        let frame_thread = Rc::new(RefCell::new(None));
+        let decoder_child_for_cleanup = decoder_child.clone();
+        let frame_thread_for_cleanup = frame_thread.clone();
 
         let app = gtk4::Application::builder()
             .application_id("org.bridgeway.Viewer")
@@ -194,14 +201,47 @@ pub mod gtk_ui {
             let accepted = Rc::new(Cell::new(false));
             let terminal_sent = Rc::new(Cell::new(false));
             let title_for_accept = activation_offer.title.clone();
+            let offer_for_accept = activation_offer.clone();
             let accepted_for_button = accepted.clone();
+            let frame_tx_for_accept = frame_tx.clone();
+            let decoder_child_for_accept = decoder_child.clone();
+            let frame_thread_for_accept = frame_thread.clone();
+            let prompt_for_startup = prompt.clone();
             let picture_for_button = picture.clone();
             let actions_for_button = actions.clone();
             let prompt_for_button = prompt.clone();
             accept.connect_clicked(move |_| {
-                if accepted_for_button.replace(true) {
+                if accepted_for_button.get() {
                     return;
                 }
+                let decoder = match choose_decoder() {
+                    Ok(decoder) => decoder,
+                    Err(err) => {
+                        prompt_for_startup
+                            .set_label(&format!("Cannot start video playback: {err}"));
+                        return;
+                    }
+                };
+                let (child, stdout) = match start_decoder(&offer_for_accept, decoder) {
+                    Ok(process) => process,
+                    Err(err) => {
+                        prompt_for_startup
+                            .set_label(&format!("Cannot start video playback: {err}"));
+                        return;
+                    }
+                };
+                let Some(frame_tx) = frame_tx_for_accept.borrow_mut().take() else {
+                    prompt_for_startup.set_label("Video playback could not be initialized.");
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                };
+                *decoder_child_for_accept.borrow_mut() = Some(child);
+                *frame_thread_for_accept.borrow_mut() = Some(std::thread::spawn(move || {
+                    read_frames(stdout, frame_size, frame_tx)
+                }));
+                accepted_for_button.set(true);
                 emit_message(&ViewerMessage::Accept);
                 picture_for_button.set_visible(true);
                 actions_for_button.set_visible(false);
@@ -435,11 +475,17 @@ pub mod gtk_ui {
             });
             window.present();
         });
-        app.run();
+        let gtk_arguments = crate::gtk_application_arguments(std::env::args());
+        let gtk_arguments: Vec<&str> = gtk_arguments.iter().map(String::as_str).collect();
+        app.run_with_args(&gtk_arguments);
 
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = frame_thread.join();
+        if let Some(mut child) = decoder_child_for_cleanup.borrow_mut().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(frame_thread) = frame_thread_for_cleanup.borrow_mut().take() {
+            let _ = frame_thread.join();
+        }
         Ok(())
     }
 
@@ -567,7 +613,9 @@ pub mod gtk_ui {
 mod tests {
     use bridgeway_proto::InputEventType;
 
-    use super::{ViewerMessage, ViewerSession, ViewerState, WindowOffer};
+    use super::{
+        ViewerMessage, ViewerSession, ViewerState, WindowOffer, gtk_application_arguments,
+    };
 
     fn offer() -> WindowOffer {
         WindowOffer::new(
@@ -578,6 +626,24 @@ mod tests {
             1080,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn gtk_arguments_exclude_viewer_options() {
+        let arguments = [
+            "bridgeway-viewer",
+            "--from",
+            "source-pc",
+            "--session",
+            "cast-1",
+        ]
+        .into_iter()
+        .map(str::to_owned);
+
+        assert_eq!(
+            gtk_application_arguments(arguments),
+            vec!["bridgeway-viewer".to_owned()]
+        );
     }
 
     #[test]

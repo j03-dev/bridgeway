@@ -318,6 +318,24 @@ async fn two_peers_discover_and_connect() {
     assert!(trust_a.lock().await.is_trusted(&b_fp));
     assert!(trust_b.lock().await.is_trusted(&a_fp));
 
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert!(
+        mesh_a
+            .peers()
+            .await
+            .iter()
+            .any(|peer| peer.device_id == "bbbbbbbbbbbbbbbb" && peer.online),
+        "peer A marked peer B offline after an idle period"
+    );
+    assert!(
+        mesh_b
+            .peers()
+            .await
+            .iter()
+            .any(|peer| peer.device_id == "aaaaaaaaaaaaaaaa" && peer.online),
+        "peer B marked peer A offline after an idle period"
+    );
+
     let source_dir = tempfile::tempdir().unwrap();
     let source_path = source_dir.path().join("hello.txt");
     let payload = b"bridgeway file transfer\n".repeat(500);

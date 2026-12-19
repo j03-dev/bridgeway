@@ -1557,7 +1557,12 @@ async fn handle_connection(
             }
             Ok(_) => {}
             Err(err) => {
-                tracing::debug!("peer {device_id} stream ended: {err}");
+                tracing::warn!(
+                    peer = %device_id,
+                    error = %err,
+                    close_reason = ?conn.close_reason(),
+                    "peer QUIC control stream ended"
+                );
                 break;
             }
         }
@@ -1935,7 +1940,9 @@ fn make_client_config(identity: &DeviceIdentity) -> Result<quinn::ClientConfig, 
 
     let quic = QuicClientConfig::try_from(crypto)
         .map_err(|e| NetError::Config(format!("QUIC client config: {e}")))?;
-    Ok(quinn::ClientConfig::new(Arc::new(quic)))
+    let mut client = quinn::ClientConfig::new(Arc::new(quic));
+    client.transport_config(make_transport_config());
+    Ok(client)
 }
 
 fn make_server_config(identity: &DeviceIdentity) -> Result<quinn::ServerConfig, NetError> {
@@ -1953,7 +1960,17 @@ fn make_server_config(identity: &DeviceIdentity) -> Result<quinn::ServerConfig, 
 
     let quic = QuicServerConfig::try_from(crypto)
         .map_err(|e| NetError::Config(format!("QUIC server config: {e}")))?;
-    Ok(quinn::ServerConfig::with_crypto(Arc::new(quic)))
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic));
+    server.transport_config(make_transport_config());
+    Ok(server)
+}
+
+fn make_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .keep_alive_interval(Some(Duration::from_secs(10)))
+        .max_idle_timeout(Some(quinn::VarInt::from_u32(90_000).into()));
+    Arc::new(transport)
 }
 
 fn signature_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
