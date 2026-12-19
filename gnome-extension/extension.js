@@ -30,7 +30,7 @@ export default class BridgewayExtension extends Extension {
 
         this._shareMenu = new PopupMenu.PopupSubMenuMenuItem(_('Share a Window…'));
         this._shareMenu.menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Loading devices…')));
-        this._shareMenu.connect('open-state-changed', (_item, open) => {
+        this._shareMenu.menu.connect('open-state-changed', (_menu, open) => {
             if (open)
                 this._refreshPeers();
         });
