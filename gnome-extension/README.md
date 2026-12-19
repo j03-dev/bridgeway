@@ -28,8 +28,10 @@ The source is minimized only after the receiver accepts, and is restored when
 the cast stops, is rejected, or fails. The receiver can also stop the session
 from **Bridgeway → Incoming Casts… → Accept/Decline**, then close the viewer or
 choose **Stop viewing** in its Bridgeway menu. The viewer has no visible menu,
-buttons, text, or window border; it preserves the shared window's aspect ratio,
-and keyboard and pointer input are relayed to the source PC.
+buttons, text, or window border; its initial size matches the focused source
+window, and video fills the available viewer area, including fullscreen.
+Keyboard and pointer input are relayed to the source PC. The encoded stream
+keeps its initial resolution if the source window is resized during a cast.
 
 `bridgewayctl cast` and `bridgewayctl stop <session-id>` remain available as
 optional troubleshooting controls.

@@ -94,24 +94,16 @@ fn normalize_pointer(
         || !widget_height.is_finite()
         || widget_width <= 0.0
         || widget_height <= 0.0
+        || x < 0.0
+        || y < 0.0
+        || x >= widget_width
+        || y >= widget_height
         || frame_width == 0
         || frame_height == 0
     {
         return None;
     }
-    let scale =
-        (widget_width / f64::from(frame_width)).min(widget_height / f64::from(frame_height));
-    let drawn_width = f64::from(frame_width) * scale;
-    let drawn_height = f64::from(frame_height) * scale;
-    let left = (widget_width - drawn_width) / 2.0;
-    let top = (widget_height - drawn_height) / 2.0;
-    if x < left || y < top || x >= left + drawn_width || y >= top + drawn_height {
-        return None;
-    }
-    Some((
-        ((x - left) / drawn_width) as f32,
-        ((y - top) / drawn_height) as f32,
-    ))
+    Some(((x / widget_width) as f32, (y / widget_height) as f32))
 }
 
 #[cfg(any(feature = "gtk-ui", test))]
@@ -245,7 +237,7 @@ pub mod gtk_ui {
                 .default_height(viewer_height as i32)
                 .build();
             let picture = gtk4::Picture::new();
-            picture.set_keep_aspect_ratio(true);
+            picture.set_keep_aspect_ratio(false);
             picture.set_focusable(true);
             picture.set_hexpand(true);
             picture.set_vexpand(true);
@@ -580,14 +572,14 @@ mod tests {
     }
 
     #[test]
-    fn normalized_pointer_accounts_for_letterboxing() {
+    fn normalized_pointer_tracks_a_filled_viewer() {
         assert_eq!(
             normalize_pointer(500.0, 250.0, 1000.0, 500.0, 1920, 1080),
             Some((0.5, 0.5))
         );
         assert_eq!(
             normalize_pointer(10.0, 250.0, 1000.0, 500.0, 1920, 1080),
-            None
+            Some((0.01, 0.5))
         );
         assert_eq!(
             normalize_pointer(f64::NAN, 250.0, 1000.0, 500.0, 1920, 1080),

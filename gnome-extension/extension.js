@@ -35,28 +35,29 @@ export default class BridgewayExtension extends Extension {
 
         this._shareMenu = new PopupMenu.PopupSubMenuMenuItem(_('Share a Window…'));
         this._shareMenu.menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Loading devices…')));
-        this._shareMenu.menu.connect('open-state-changed', (_menu, open) => {
-            if (open) {
-                this._refreshPeers();
+        this._indicator.menu.connect('open-state-changed', (_menu, open) => {
+            if (open)
                 this._refreshIncomingOffers();
-            }
+        });
+        this._shareMenu.menu.connect('open-state-changed', (_menu, open) => {
+            if (open)
+                this._refreshPeers();
         });
         this._indicator.menu.addMenuItem(this._shareMenu);
-        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._incomingSeparatorBefore = new PopupMenu.PopupSeparatorMenuItem();
+        this._indicator.menu.addMenuItem(this._incomingSeparatorBefore);
         this._incomingSection = new PopupMenu.PopupMenuSection();
         this._indicator.menu.addMenuItem(this._incomingSection);
-        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._incomingSeparatorAfter = new PopupMenu.PopupSeparatorMenuItem();
+        this._indicator.menu.addMenuItem(this._incomingSeparatorAfter);
         this._activeSection = new PopupMenu.PopupMenuSection();
         this._indicator.menu.addMenuItem(this._activeSection);
         this._rebuildIncomingMenu();
         this._rebuildActiveMenu();
         Main.panel.addToStatusArea(this.uuid, this._indicator);
 
-        this._connectProxy().then(() => {
-            this._refreshIncomingOffers();
-            this._refreshPeers();
-        }).catch(error => {
-            this._notify(_('Bridgeway is unavailable'), error.message);
+        this._connectProxy().catch(error => {
+            console.debug(`Bridgeway: D-Bus is not ready yet: ${error.message}`);
         });
     }
 
@@ -206,14 +207,20 @@ export default class BridgewayExtension extends Extension {
         }
 
         const title = source.get_title() || _('Shared window');
+        const rect = source.get_frame_rect();
         this._pendingStarts.set(
             peer.deviceId,
             (this._pendingStarts.get(peer.deviceId) ?? 0) + 1
         );
         try {
             const reply = await this._call(
-                'CastWindow',
-                new GLib.Variant('(ss)', [peer.deviceId, title])
+                'CastWindowWithSize',
+                new GLib.Variant('(ssuu)', [
+                    peer.deviceId,
+                    title,
+                    Math.max(1, rect.width),
+                    Math.max(1, rect.height),
+                ])
             );
             const [sessionId] = reply.deep_unpack();
             if (!this._enabled) {
@@ -370,9 +377,7 @@ export default class BridgewayExtension extends Extension {
     _rebuildActiveMenu() {
         this._activeSection.removeAll();
         if (this._sessions.size === 0) {
-            this._activeSection.addMenuItem(
-                new PopupMenu.PopupMenuItem(_('No active casts'))
-            );
+            this._updateMenuVisibility();
             return;
         }
 
@@ -390,14 +395,13 @@ export default class BridgewayExtension extends Extension {
             });
             this._activeSection.addMenuItem(item);
         }
+        this._updateMenuVisibility();
     }
 
     _rebuildIncomingMenu() {
         this._incomingSection.removeAll();
         if (this._incomingOffers.size === 0) {
-            this._incomingSection.addMenuItem(
-                new PopupMenu.PopupMenuItem(_('No incoming cast requests'))
-            );
+            this._updateMenuVisibility();
             return;
         }
 
@@ -414,6 +418,16 @@ export default class BridgewayExtension extends Extension {
             request.menu.addMenuItem(decline);
             this._incomingSection.addMenuItem(request);
         }
+        this._updateMenuVisibility();
+    }
+
+    _updateMenuVisibility() {
+        const hasIncomingOffers = this._incomingOffers.size > 0;
+        const hasActiveCasts = this._sessions.size > 0;
+        this._incomingSeparatorBefore.actor.visible = hasIncomingOffers;
+        this._incomingSection.actor.visible = hasIncomingOffers;
+        this._incomingSeparatorAfter.actor.visible = hasIncomingOffers && hasActiveCasts;
+        this._activeSection.actor.visible = hasActiveCasts;
     }
 
     async _respondToOffer(sessionId, accept) {

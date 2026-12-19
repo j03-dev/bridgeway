@@ -256,6 +256,7 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `SendFile` | `(ssb) -> s` | `(device_id, file_uri_or_path, auto_open)`; returns `transfer_id` and streams over QUIC in the background |
 | `GetClipboardStatus` | `() -> (ssss)` | `(backend, local_offer_id, remote_offer_id, last_mime_type)` for the Universal Clipboard |
 | `CastWindow` | `(ss) -> s` | Starts a window cast to a trusted online device |
+| `CastWindowWithSize` | `(ssuu) -> s` | Starts a cast using the focused GNOME window's width and height |
 | `GetPendingCastOffers` | `() -> a(sssuu)` | Pending `(session_id, from_device, title, width, height)` requests |
 | `AcceptCast` | `(s)` | Accepts a pending incoming window cast |
 | `RejectCast` | `(s)` | Rejects a pending incoming window cast |

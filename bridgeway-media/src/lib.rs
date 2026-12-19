@@ -268,10 +268,22 @@ pub struct CaptureSession {
 impl CaptureSession {
     /// Ask the ScreenCast portal to select one window and start encoding it.
     pub async fn start(window_title: impl Into<String>) -> Result<Self, MediaError> {
-        Self::start_source(window_title.into(), SourceType::WINDOW).await
+        Self::start_source(window_title.into(), SourceType::WINDOW, None).await
     }
 
-    async fn start_source(window_title: String, source: SourceType) -> Result<Self, MediaError> {
+    /// Start capture using the dimensions of the focused GNOME window.
+    pub async fn start_with_dimensions(
+        window_title: impl Into<String>,
+        dimensions: (u32, u32),
+    ) -> Result<Self, MediaError> {
+        Self::start_source(window_title.into(), SourceType::WINDOW, Some(dimensions)).await
+    }
+
+    async fn start_source(
+        window_title: String,
+        source: SourceType,
+        preferred_dimensions: Option<(u32, u32)>,
+    ) -> Result<Self, MediaError> {
         let portal = Screencast::new()
             .await
             .map_err(|err| MediaError::Portal(err.to_string()))?;
@@ -308,7 +320,7 @@ impl CaptureSession {
             let stream = response.streams().first().ok_or_else(|| {
                 MediaError::Unavailable("portal selected no capture stream".to_string())
             })?;
-            let (width, height) = capture_dimensions(stream.size())?;
+            let (width, height) = capture_dimensions(stream.size(), preferred_dimensions)?;
             let node_id = stream.pipe_wire_node_id();
             let pipewire_fd = portal
                 .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -409,21 +421,37 @@ fn ensure_capture_source_available(
     )))
 }
 
-fn capture_dimensions(stream_size: Option<(i32, i32)>) -> Result<(u32, u32), MediaError> {
-    let Some((width, height)) = stream_size else {
-        return Err(MediaError::Unavailable(
-            "portal did not provide capture dimensions".to_string(),
-        ));
+fn capture_dimensions(
+    stream_size: Option<(i32, i32)>,
+    preferred_dimensions: Option<(u32, u32)>,
+) -> Result<(u32, u32), MediaError> {
+    let dimensions = match preferred_dimensions {
+        Some(dimensions) => dimensions,
+        None => {
+            let Some((width, height)) = stream_size else {
+                return Err(MediaError::Unavailable(
+                    "portal did not provide capture dimensions".to_string(),
+                ));
+            };
+            (
+                u32::try_from(width).map_err(|_| {
+                    MediaError::Unavailable("portal returned invalid capture width".to_string())
+                })?,
+                u32::try_from(height).map_err(|_| {
+                    MediaError::Unavailable("portal returned invalid capture height".to_string())
+                })?,
+            )
+        }
     };
-    let width = u32::try_from(width).map_err(|_| {
-        MediaError::Unavailable("portal returned invalid capture width".to_string())
-    })?;
-    let height = u32::try_from(height).map_err(|_| {
-        MediaError::Unavailable("portal returned invalid capture height".to_string())
-    })?;
-    if width == 0 || height == 0 {
+    let (width, height) = dimensions;
+    if width == 0
+        || height == 0
+        || width > 16_384
+        || height > 16_384
+        || u64::from(width) * u64::from(height) > 16_777_216
+    {
         return Err(MediaError::Unavailable(
-            "portal returned empty capture dimensions".to_string(),
+            "capture dimensions are outside the supported range".to_string(),
         ));
     }
     Ok((width, height))
@@ -610,7 +638,7 @@ mod tests {
     #[test]
     fn capture_uses_portal_size_when_available() {
         assert_eq!(
-            capture_dimensions(Some((2560, 1440))).unwrap(),
+            capture_dimensions(Some((2560, 1440)), None).unwrap(),
             (2560, 1440)
         );
     }
@@ -618,10 +646,32 @@ mod tests {
     #[test]
     fn capture_requires_portal_dimensions() {
         assert!(matches!(
-            capture_dimensions(None),
+            capture_dimensions(None, None),
             Err(MediaError::Unavailable(message))
                 if message == "portal did not provide capture dimensions"
         ));
+    }
+
+    #[test]
+    fn focused_window_dimensions_override_portal_dimensions() {
+        assert_eq!(
+            capture_dimensions(Some((1920, 1080)), Some((800, 600))).unwrap(),
+            (800, 600)
+        );
+    }
+
+    #[test]
+    fn focused_window_dimensions_work_when_portal_omits_dimensions() {
+        assert_eq!(
+            capture_dimensions(None, Some((800, 600))).unwrap(),
+            (800, 600)
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_focused_window_dimensions() {
+        assert!(capture_dimensions(Some((1920, 1080)), Some((0, 600))).is_err());
+        assert!(capture_dimensions(Some((1920, 1080)), Some((16_384, 16_384))).is_err());
     }
 
     #[test]

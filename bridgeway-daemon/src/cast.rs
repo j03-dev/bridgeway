@@ -107,8 +107,33 @@ impl CastManager {
         device_id: &str,
         window_title: String,
     ) -> Result<String, CastError> {
+        self.start_window_cast_inner(device_id, window_title, None)
+            .await
+    }
+
+    pub async fn start_window_cast_with_dimensions(
+        &self,
+        device_id: &str,
+        window_title: String,
+        dimensions: (u32, u32),
+    ) -> Result<String, CastError> {
+        self.start_window_cast_inner(device_id, window_title, Some(dimensions))
+            .await
+    }
+
+    async fn start_window_cast_inner(
+        &self,
+        device_id: &str,
+        window_title: String,
+        dimensions: Option<(u32, u32)>,
+    ) -> Result<String, CastError> {
         self.ensure_peer_online(device_id).await?;
-        let capture = CaptureSession::start(window_title.clone()).await?;
+        let capture = match dimensions {
+            Some(dimensions) => {
+                CaptureSession::start_with_dimensions(window_title.clone(), dimensions).await?
+            }
+            None => CaptureSession::start(window_title.clone()).await?,
+        };
         self.start_capture_cast(device_id, capture, CastKind::Window)
             .await
     }

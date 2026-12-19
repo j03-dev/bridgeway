@@ -224,6 +224,21 @@ impl Daemon {
             .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
+    async fn cast_window_with_size(
+        &self,
+        device_id: String,
+        window_title: String,
+        width: u32,
+        height: u32,
+    ) -> zbus::fdo::Result<String> {
+        validate_cast_window_args(&device_id, &window_title)?;
+        validate_cast_window_dimensions(width, height)?;
+        self.casts
+            .start_window_cast_with_dimensions(&device_id, window_title, (width, height))
+            .await
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+    }
+
     async fn get_pending_cast_offers(&self) -> Vec<(String, String, String, u32, u32)> {
         self.casts.pending_offers().await
     }
@@ -323,6 +338,20 @@ fn validate_cast_window_args(device_id: &str, window_title: &str) -> zbus::fdo::
     Ok(())
 }
 
+fn validate_cast_window_dimensions(width: u32, height: u32) -> zbus::fdo::Result<()> {
+    if width == 0
+        || height == 0
+        || width > 16_384
+        || height > 16_384
+        || u64::from(width) * u64::from(height) > 16_777_216
+    {
+        return Err(zbus::fdo::Error::InvalidArgs(
+            "window dimensions are outside the supported range".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn device_label(hostname: &str) -> String {
     if hostname.trim().is_empty() {
         "Bridgeway PC"
@@ -355,7 +384,9 @@ fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_label, resolve_file_uri, validate_cast_window_args};
+    use super::{
+        device_label, resolve_file_uri, validate_cast_window_args, validate_cast_window_dimensions,
+    };
 
     #[test]
     fn device_labels_show_the_hostname_without_a_device_id_suffix() {
@@ -382,5 +413,12 @@ mod tests {
         assert!(validate_cast_window_args("device-1", "Editor").is_ok());
         assert!(validate_cast_window_args("", "Editor").is_err());
         assert!(validate_cast_window_args("device-1", &"x".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn validates_cast_window_dimensions() {
+        assert!(validate_cast_window_dimensions(800, 600).is_ok());
+        assert!(validate_cast_window_dimensions(0, 600).is_err());
+        assert!(validate_cast_window_dimensions(16_384, 16_384).is_err());
     }
 }
