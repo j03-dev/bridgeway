@@ -16,6 +16,31 @@ pub const INTERFACE: &str = "org.bridgeway.Daemon1";
 
 const VALID_EDGES: [&str; 5] = ["left", "right", "top", "bottom", "none"];
 
+/// Snapshot of the Universal Clipboard state exposed over D-Bus.
+#[derive(Debug, Clone)]
+pub struct ClipboardStatus {
+    /// Active backend (`starting`, `wl-clipboard`, `portal`, `file-store`,
+    /// `unavailable`).
+    pub backend: String,
+    /// Last local clipboard offer published to peers.
+    pub local_offer: String,
+    /// Last remote clipboard offer received from a peer.
+    pub remote_offer: String,
+    /// Last MIME type published or applied.
+    pub last_mime: String,
+}
+
+impl Default for ClipboardStatus {
+    fn default() -> Self {
+        Self {
+            backend: "starting".to_string(),
+            local_offer: String::new(),
+            remote_offer: String::new(),
+            last_mime: String::new(),
+        }
+    }
+}
+
 /// State served over D-Bus. Shared across the mesh event task and the object
 /// server.
 #[derive(Clone)]
@@ -32,6 +57,7 @@ pub struct Daemon {
     pub sync: Option<Arc<SyncClient>>,
     pub sync_notify: Arc<Notify>,
     pub mesh: Arc<Mesh>,
+    pub clipboard: Arc<RwLock<ClipboardStatus>>,
 }
 
 #[interface(name = "org.bridgeway.Daemon1")]
@@ -168,6 +194,17 @@ impl Daemon {
             metadata.len()
         );
         Ok(transfer_id)
+    }
+
+    /// Returns `(backend, local_offer_id, remote_offer_id, last_mime_type)`.
+    async fn get_clipboard_status(&self) -> (String, String, String, String) {
+        let status = self.clipboard.read().await;
+        (
+            status.backend.clone(),
+            status.local_offer.clone(),
+            status.remote_offer.clone(),
+            status.last_mime.clone(),
+        )
     }
 
     async fn cast_window(

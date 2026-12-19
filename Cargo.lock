@@ -92,6 +92,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "serde",
+ "serde_repr",
  "tokio",
  "zbus",
 ]
@@ -236,9 +237,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridgeway-clipboard"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "bridgeway-proto",
+ "dirs",
+ "futures-util",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
 name = "bridgeway-daemon"
 version = "0.1.0"
 dependencies = [
+ "bridgeway-clipboard",
  "bridgeway-goa",
  "bridgeway-identity",
  "bridgeway-net",

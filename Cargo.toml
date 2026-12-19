@@ -5,6 +5,7 @@ members = [
     "bridgeway-identity",
     "bridgeway-net",
     "bridgeway-sync",
+    "bridgeway-clipboard",
     "bridgeway-daemon",
 ]
 resolver = "3"
@@ -22,8 +23,9 @@ bridgeway-goa = { path = "bridgeway-goa" }
 bridgeway-identity = { path = "bridgeway-identity" }
 bridgeway-net = { path = "bridgeway-net" }
 bridgeway-sync = { path = "bridgeway-sync" }
+bridgeway-clipboard = { path = "bridgeway-clipboard" }
 
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "time", "fs", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "time", "fs", "signal", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 postcard = { version = "1", features = ["use-std"] }

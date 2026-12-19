@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridgeway_identity::{DeviceIdentity, TrustStore, cert_fingerprint, generate_key_material};
-use bridgeway_net::{Mesh, MeshConfig, MeshEvent, PeerInfo};
+use bridgeway_net::{
+    IncomingClipboardOffer, IncomingClipboardPayload, Mesh, MeshConfig, MeshEvent, PeerInfo,
+};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 fn make_identity(device_id: &str, hostname: &str) -> DeviceIdentity {
@@ -58,6 +61,48 @@ async fn wait_incoming(
     })
     .await
     .expect("timed out waiting for incoming file")
+}
+
+async fn wait_clipboard_offer(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+) -> IncomingClipboardOffer {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::ClipboardOffer(offer)) if offer.from_device == expected_from => {
+                    return offer;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for clipboard offer")
+}
+
+async fn wait_clipboard_payload(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_offer: &str,
+) -> IncomingClipboardPayload {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::ClipboardPayload(payload))
+                    if payload.from_device == expected_from
+                        && payload.offer_id == expected_offer =>
+                {
+                    return payload;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for clipboard payload")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -124,6 +169,45 @@ async fn two_peers_discover_and_connect() {
         tokio::fs::read(&incoming.local_path).await.unwrap(),
         payload
     );
+
+    // Universal Clipboard: announce an offer, request a MIME type lazily, and
+    // receive the payload over a unidirectional stream.
+    let clipboard_data = b"hello from bridgeway clipboard\n".to_vec();
+    let digest = hex::encode(Sha256::digest(&clipboard_data));
+    let mut payloads = std::collections::HashMap::new();
+    payloads.insert(
+        "text/plain;charset=utf-8".to_string(),
+        clipboard_data.clone(),
+    );
+    let delivered = mesh_a
+        .publish_clipboard_offer(
+            "offer-1".to_string(),
+            vec!["text/plain;charset=utf-8".to_string()],
+            payloads,
+            clipboard_data.len() as u64,
+            digest.clone(),
+        )
+        .await
+        .expect("publish clipboard offer");
+    assert_eq!(delivered, 1);
+    let offer = wait_clipboard_offer(&mut rx_b, "aaaaaaaaaaaaaaaa").await;
+    assert_eq!(offer.offer_id, "offer-1");
+    assert_eq!(offer.mime_types, vec!["text/plain;charset=utf-8"]);
+    assert_eq!(offer.byte_size, clipboard_data.len() as u64);
+    assert_eq!(offer.sha256, digest);
+
+    mesh_b
+        .request_clipboard(
+            "aaaaaaaaaaaaaaaa",
+            &offer.offer_id,
+            "text/plain;charset=utf-8",
+        )
+        .await
+        .expect("request clipboard payload");
+    let received = wait_clipboard_payload(&mut rx_b, "aaaaaaaaaaaaaaaa", "offer-1").await;
+    assert_eq!(received.mime_type, "text/plain;charset=utf-8");
+    assert_eq!(received.total_bytes, clipboard_data.len() as u64);
+    assert_eq!(received.data, clipboard_data);
 
     mesh_a.shutdown();
     mesh_b.shutdown();

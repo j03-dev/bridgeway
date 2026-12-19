@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bridgeway_daemon::{BUS_NAME, Daemon, INTERFACE, OBJECT_PATH};
+mod clipboard;
+
+use bridgeway_daemon::{BUS_NAME, ClipboardStatus, Daemon, INTERFACE, OBJECT_PATH};
 use bridgeway_goa::{Account, active_account};
 use bridgeway_identity::{TrustStore, load_or_create_identity};
 use bridgeway_net::{Mesh, MeshConfig, MeshEvent};
@@ -66,6 +68,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let peers = Arc::new(RwLock::new(HashMap::new()));
     let edges = Arc::new(Mutex::new(HashMap::new()));
+    let clipboard_status = Arc::new(RwLock::new(ClipboardStatus::default()));
     if let Some(sync) = sync.clone() {
         spawn_sync_loop(sync, trust.clone(), sync_notify.clone());
     }
@@ -82,6 +85,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         sync,
         sync_notify: sync_notify.clone(),
         mesh: mesh.clone(),
+        clipboard: clipboard_status.clone(),
     };
 
     let conn = zbus::connection::Builder::session()
@@ -90,7 +94,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .await?;
 
-    spawn_mesh_events(event_rx, conn.clone(), peers, sync_notify);
+    let (clipboard_mesh_tx, clipboard_mesh_rx) = mpsc::channel(128);
+    spawn_mesh_events(
+        event_rx,
+        conn.clone(),
+        peers,
+        sync_notify,
+        clipboard_mesh_tx,
+    );
+    clipboard::spawn(mesh.clone(), clipboard_mesh_rx, clipboard_status.clone());
 
     tracing::info!("serving {INTERFACE} on {OBJECT_PATH} as {BUS_NAME}");
     tracing::info!(
@@ -143,6 +155,7 @@ fn spawn_mesh_events(
     conn: zbus::Connection,
     peers: Arc<RwLock<HashMap<String, bridgeway_net::PeerInfo>>>,
     sync_notify: Arc<Notify>,
+    clipboard_tx: mpsc::Sender<clipboard::ClipboardMeshEvent>,
 ) {
     tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
@@ -205,6 +218,20 @@ fn spawn_mesh_events(
                         .await
                     {
                         tracing::warn!("failed to emit IncomingFileReceived: {err}");
+                    }
+                }
+                MeshEvent::ClipboardOffer(offer) => {
+                    if let Err(err) =
+                        clipboard_tx.try_send(clipboard::ClipboardMeshEvent::Offer(offer))
+                    {
+                        tracing::warn!("dropping clipboard offer event: {err}");
+                    }
+                }
+                MeshEvent::ClipboardPayload(payload) => {
+                    if let Err(err) =
+                        clipboard_tx.try_send(clipboard::ClipboardMeshEvent::Payload(payload))
+                    {
+                        tracing::warn!("dropping clipboard payload event: {err}");
                     }
                 }
             }

@@ -5,19 +5,22 @@
 //! so a pair never opens two connections. Certificates are pinned by SHA-256
 //! fingerprint and TOFU-trusted on first contact.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod clipboard;
 pub mod transfer;
 
 use bridgeway_identity::{
     DeviceIdentity, TrustOutcome, TrustStore, beacon_is_valid, beacon_token, cert_fingerprint,
     unix_minute,
 };
-use bridgeway_proto::{Frame, capabilities, read_frame, write_frame};
+use bridgeway_proto::{
+    DataStreamHeader, Frame, MAX_CLIPBOARD_BYTES, capabilities, read_frame, write_frame,
+};
 use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -44,6 +47,8 @@ pub struct PeerInfo {
 pub enum MeshEvent {
     PeerStatus(PeerInfo),
     IncomingFile(IncomingFile),
+    ClipboardOffer(IncomingClipboardOffer),
+    ClipboardPayload(IncomingClipboardPayload),
 }
 
 /// A file received from a trusted peer and saved locally.
@@ -55,6 +60,26 @@ pub struct IncomingFile {
     pub mime_type: String,
     pub auto_open: bool,
     pub total_bytes: u64,
+}
+
+/// A clipboard announcement received from a trusted peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingClipboardOffer {
+    pub from_device: String,
+    pub offer_id: String,
+    pub mime_types: Vec<String>,
+    pub byte_size: u64,
+    pub sha256: String,
+}
+
+/// A clipboard payload received for a previously requested offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingClipboardPayload {
+    pub from_device: String,
+    pub offer_id: String,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    pub data: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -85,6 +110,44 @@ pub enum NetError {
     Config(String),
     #[error("file transfer error: {0}")]
     Transfer(String),
+    #[error("clipboard error: {0}")]
+    Clipboard(String),
+}
+
+#[derive(Clone)]
+struct PeerConnection {
+    conn: quinn::Connection,
+    control_tx: mpsc::Sender<Frame>,
+}
+
+#[derive(Default)]
+struct ClipboardCache {
+    offers: HashMap<String, Arc<clipboard::LocalClipboardOffer>>,
+    order: VecDeque<String>,
+}
+
+impl ClipboardCache {
+    const MAX_OFFERS: usize = 8;
+
+    fn insert(&mut self, offer: clipboard::LocalClipboardOffer) {
+        let offer_id = offer.offer_id.clone();
+        if self
+            .offers
+            .insert(offer_id.clone(), Arc::new(offer))
+            .is_none()
+        {
+            self.order.push_back(offer_id);
+        }
+        while self.order.len() > Self::MAX_OFFERS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.offers.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, offer_id: &str) -> Option<Arc<clipboard::LocalClipboardOffer>> {
+        self.offers.get(offer_id).cloned()
+    }
 }
 
 #[derive(Default)]
@@ -92,7 +155,9 @@ struct MeshState {
     peers: HashMap<String, PeerInfo>,
     connected: HashSet<String>,
     connecting: HashSet<String>,
-    connections: HashMap<String, quinn::Connection>,
+    connections: HashMap<String, PeerConnection>,
+    local_clipboards: ClipboardCache,
+    local_clipboard_frame: Option<Frame>,
 }
 
 /// Running mesh: owns the QUIC endpoint and the mDNS daemon.
@@ -173,7 +238,10 @@ impl Mesh {
         }
         let conn = {
             let state = self.state.read().await;
-            state.connections.get(device_id).cloned()
+            state
+                .connections
+                .get(device_id)
+                .map(|connection| connection.conn.clone())
         }
         .ok_or_else(|| NetError::Transfer(format!("device {device_id} is not online")))?;
 
@@ -197,6 +265,112 @@ impl Mesh {
             }
         });
         Ok(transfer_id)
+    }
+
+    /// Announce a local clipboard snapshot to every connected peer. The
+    /// payloads stay cached locally so remote peers can lazily fetch one MIME
+    /// type with [`Mesh::request_clipboard`]. Returns how many peers the offer
+    /// was queued for.
+    pub async fn publish_clipboard_offer(
+        &self,
+        offer_id: String,
+        mime_types: Vec<String>,
+        payloads: HashMap<String, Vec<u8>>,
+        byte_size: u64,
+        sha256: String,
+    ) -> Result<usize, NetError> {
+        if offer_id.trim().is_empty() || offer_id.len() > 128 {
+            return Err(NetError::Clipboard(
+                "clipboard offer_id must be 1..=128 bytes".to_string(),
+            ));
+        }
+        if mime_types.is_empty()
+            || mime_types.len() > 16
+            || mime_types
+                .iter()
+                .any(|mime| mime.trim().is_empty() || mime.len() > 128)
+            || payloads.is_empty()
+        {
+            return Err(NetError::Clipboard(
+                "clipboard offer needs 1..=16 valid MIME types and payloads".to_string(),
+            ));
+        }
+        if !payloads
+            .values()
+            .all(|data| data.len() <= MAX_CLIPBOARD_BYTES)
+        {
+            return Err(NetError::Clipboard(format!(
+                "clipboard payload exceeds limit of {MAX_CLIPBOARD_BYTES}"
+            )));
+        }
+        let Some(primary) = mime_types.first().and_then(|mime| payloads.get(mime)) else {
+            return Err(NetError::Clipboard(
+                "clipboard offer primary MIME type has no payload".to_string(),
+            ));
+        };
+        if byte_size != primary.len() as u64 {
+            return Err(NetError::Clipboard(
+                "clipboard offer byte_size does not match the primary payload".to_string(),
+            ));
+        }
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(NetError::Clipboard(
+                "clipboard offer sha256 must be 64 hex characters".to_string(),
+            ));
+        }
+        let frame = Frame::ClipboardOffer {
+            offer_id: offer_id.clone(),
+            mime_types: mime_types.clone(),
+            byte_size,
+            sha256: sha256.clone(),
+        };
+        let senders: Vec<mpsc::Sender<Frame>> = {
+            let mut state = self.state.write().await;
+            state
+                .local_clipboards
+                .insert(clipboard::LocalClipboardOffer {
+                    offer_id,
+                    mime_types,
+                    payloads,
+                });
+            state.local_clipboard_frame = Some(frame.clone());
+            state
+                .connections
+                .values()
+                .map(|connection| connection.control_tx.clone())
+                .collect()
+        };
+        let mut delivered = 0;
+        for tx in senders {
+            if tx.try_send(frame.clone()).is_ok() {
+                delivered += 1;
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// Ask a peer for the payload of a previously offered clipboard item.
+    /// The answer arrives asynchronously as [`MeshEvent::ClipboardPayload`].
+    pub async fn request_clipboard(
+        &self,
+        device_id: &str,
+        offer_id: &str,
+        mime_type: &str,
+    ) -> Result<(), NetError> {
+        let tx = {
+            let state = self.state.read().await;
+            state
+                .connections
+                .get(device_id)
+                .map(|connection| connection.control_tx.clone())
+        }
+        .ok_or_else(|| NetError::Clipboard(format!("device {device_id} is not online")))?;
+        tx.send(Frame::ClipboardRequest {
+            offer_id: offer_id.to_string(),
+            mime_type: mime_type.to_string(),
+        })
+        .await
+        .map_err(|_| NetError::Clipboard(format!("control stream to {device_id} is closed")))
     }
 
     pub fn shutdown(&self) {
@@ -539,10 +713,17 @@ async fn handle_connection(
         trust.save().await?;
     }
 
+    let (control_tx, mut control_rx) = mpsc::channel::<Frame>(64);
     {
         let mut state = state.write().await;
         state.connected.insert(device_id.clone());
-        state.connections.insert(device_id.clone(), conn.clone());
+        state.connections.insert(
+            device_id.clone(),
+            PeerConnection {
+                conn: conn.clone(),
+                control_tx: control_tx.clone(),
+            },
+        );
     }
     upsert_online_peer(
         &state,
@@ -568,6 +749,22 @@ async fn handle_connection(
     };
     write_frame(&mut send, &status).await?;
 
+    let writer_handle = tokio::spawn(async move {
+        while let Some(frame) = control_rx.recv().await {
+            if let Err(err) = write_frame(&mut send, &frame).await {
+                tracing::debug!("control stream write ended: {err}");
+                break;
+            }
+        }
+    });
+
+    // Bring the newly connected peer up to date with the latest local
+    // clipboard offer, so copies made before it came online still sync.
+    let initial_clipboard = { state.read().await.local_clipboard_frame.clone() };
+    if let Some(frame) = initial_clipboard {
+        let _ = control_tx.try_send(frame);
+    }
+
     loop {
         match read_frame::<_, Frame>(&mut recv).await {
             Ok(Frame::PeerStatus {
@@ -591,6 +788,54 @@ async fn handle_connection(
                     .await;
                 }
             }
+            Ok(Frame::ClipboardOffer {
+                offer_id,
+                mime_types,
+                byte_size,
+                sha256,
+            }) => {
+                if !valid_clipboard_offer(&offer_id, &mime_types, byte_size, &sha256) {
+                    tracing::warn!("ignoring invalid clipboard offer from {device_id}");
+                    continue;
+                }
+                let _ = tx
+                    .send(MeshEvent::ClipboardOffer(IncomingClipboardOffer {
+                        from_device: device_id.clone(),
+                        offer_id,
+                        mime_types,
+                        byte_size,
+                        sha256,
+                    }))
+                    .await;
+            }
+            Ok(Frame::ClipboardRequest {
+                offer_id,
+                mime_type,
+            }) => {
+                let offer = { state.read().await.local_clipboards.get(&offer_id) };
+                match offer {
+                    Some(offer) => {
+                        let conn = conn.clone();
+                        let peer_id = device_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = clipboard::serve_clipboard_request(
+                                &conn, &offer, &offer_id, &mime_type,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    "serving clipboard request from {peer_id} failed: {err}"
+                                );
+                            }
+                        });
+                    }
+                    None => {
+                        tracing::debug!(
+                            "clipboard request from {device_id} for unknown offer {offer_id}"
+                        );
+                    }
+                }
+            }
             Ok(_) => {}
             Err(err) => {
                 tracing::debug!("peer {device_id} stream ended: {err}");
@@ -599,15 +844,16 @@ async fn handle_connection(
         }
     }
 
+    writer_handle.abort();
     let changed = {
         let mut state = state.write().await;
         state.connected.remove(&device_id);
-        if state
+        let same_connection = state
             .connections
             .get(&device_id)
-            .map(|connection| connection.stable_id())
-            == Some(conn.stable_id())
-        {
+            .map(|connection| connection.conn.stable_id())
+            == Some(conn.stable_id());
+        if same_connection {
             state.connections.remove(&device_id);
         }
         if let Some(peer) = state.peers.get_mut(&device_id) {
@@ -643,31 +889,91 @@ fn spawn_uni_accept_loop(
             let download_dir = download_dir.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
-                match transfer::read_file_stream(&mut recv, &download_dir).await {
-                    Ok(received) => {
-                        tracing::info!(
-                            "received file {} ({} bytes) from {from_device}",
-                            received.local_path.display(),
-                            received.total_bytes
-                        );
-                        let _ = tx
-                            .send(MeshEvent::IncomingFile(IncomingFile {
-                                from_device,
-                                transfer_id: received.transfer_id,
-                                local_path: received.local_path,
-                                mime_type: received.mime_type,
-                                auto_open: received.auto_open,
-                                total_bytes: received.total_bytes,
-                            }))
-                            .await;
-                    }
+                let header = match clipboard::read_data_stream_header(&mut recv).await {
+                    Ok(header) => header,
                     Err(err) => {
-                        tracing::warn!("file transfer from {from_device} failed: {err}");
+                        tracing::warn!("invalid data stream header from {from_device}: {err}");
+                        return;
+                    }
+                };
+                match header {
+                    DataStreamHeader::File(header) => match transfer::read_file_stream_with_header(
+                        &mut recv,
+                        header,
+                        &download_dir,
+                    )
+                    .await
+                    {
+                        Ok(received) => {
+                            tracing::info!(
+                                "received file {} ({} bytes) from {from_device}",
+                                received.local_path.display(),
+                                received.total_bytes
+                            );
+                            let _ = tx
+                                .send(MeshEvent::IncomingFile(IncomingFile {
+                                    from_device,
+                                    transfer_id: received.transfer_id,
+                                    local_path: received.local_path,
+                                    mime_type: received.mime_type,
+                                    auto_open: received.auto_open,
+                                    total_bytes: received.total_bytes,
+                                }))
+                                .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!("file transfer from {from_device} failed: {err}");
+                        }
+                    },
+                    DataStreamHeader::Clipboard(header) => {
+                        match clipboard::read_clipboard_payload(&mut recv, &header).await {
+                            Ok(data) => {
+                                tracing::debug!(
+                                    "received clipboard payload {} for {} ({} bytes) from {from_device}",
+                                    header.mime_type,
+                                    header.offer_id,
+                                    data.len()
+                                );
+                                let _ = tx
+                                    .send(MeshEvent::ClipboardPayload(IncomingClipboardPayload {
+                                        from_device,
+                                        offer_id: header.offer_id,
+                                        mime_type: header.mime_type,
+                                        total_bytes: header.total_bytes,
+                                        data,
+                                    }))
+                                    .await;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "clipboard transfer from {from_device} failed: {err}"
+                                );
+                            }
+                        }
                     }
                 }
             });
         }
     });
+}
+
+fn valid_clipboard_offer(
+    offer_id: &str,
+    mime_types: &[String],
+    byte_size: u64,
+    sha256: &str,
+) -> bool {
+    let offer_id = offer_id.trim();
+    !offer_id.is_empty()
+        && offer_id.len() <= 128
+        && !mime_types.is_empty()
+        && mime_types.len() <= 16
+        && mime_types
+            .iter()
+            .all(|mime| !mime.trim().is_empty() && mime.len() <= 128)
+        && byte_size <= MAX_CLIPBOARD_BYTES as u64
+        && sha256.len() == 64
+        && sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 async fn upsert_online_peer(

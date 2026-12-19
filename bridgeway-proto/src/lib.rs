@@ -28,6 +28,9 @@ pub const CHUNK_SIZE: usize = 64 * 1024;
 /// [`CHUNK_SIZE`] to leave room for zstd framing).
 pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 
+/// Upper bound for a clipboard payload accepted from or sent to a peer.
+pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+
 /// Messages exchanged on the bidirectional control stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Frame {
@@ -120,6 +123,13 @@ pub struct ClipboardPayloadHeader {
     pub offer_id: String,
     pub mime_type: String,
     pub total_bytes: u64,
+}
+
+/// Tagged header identifying the kind of unidirectional data stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataStreamHeader {
+    File(FileStreamHeader),
+    Clipboard(ClipboardPayloadHeader),
 }
 
 /// Header preceding a media data stream (Phase 4).
@@ -251,6 +261,19 @@ mod tests {
         write_frame(&mut a, &frame).await.unwrap();
         let decoded: Frame = read_frame(&mut b).await.unwrap();
         assert_eq!(decoded, frame);
+    }
+
+    #[tokio::test]
+    async fn data_stream_headers_round_trip() {
+        let (mut a, mut b) = duplex(4096);
+        let header = DataStreamHeader::Clipboard(ClipboardPayloadHeader {
+            offer_id: "offer-1".into(),
+            mime_type: "text/plain;charset=utf-8".into(),
+            total_bytes: 5,
+        });
+        write_frame(&mut a, &header).await.unwrap();
+        let decoded: DataStreamHeader = read_frame(&mut b).await.unwrap();
+        assert_eq!(decoded, header);
     }
 
     #[tokio::test]

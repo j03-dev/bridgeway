@@ -23,6 +23,8 @@ enum Command {
     Revoke { device_id: String },
     /// Sync the trusted-devices cache with the account cloud folder.
     Sync,
+    /// Show the Universal Clipboard backend and last offers.
+    Clipboard,
     /// Send a file to a trusted online device.
     Send {
         /// Target device ID or hostname.
@@ -61,8 +63,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("account: none");
             }
             print_devices(&proxy).await?;
+            print_clipboard_summary(&proxy).await?;
         }
         Command::Devices => print_devices(&proxy).await?,
+        Command::Clipboard => print_clipboard_details(&proxy).await?,
         Command::Revoke { device_id } => {
             let reply = proxy
                 .call_method("RevokeDevice", &(device_id.as_str(),))
@@ -140,6 +144,54 @@ fn resolve_input_path(file: &str) -> Result<PathBuf, Box<dyn std::error::Error>>
     } else {
         Ok(PathBuf::from(file))
     }
+}
+
+async fn print_clipboard_status(
+    proxy: &zbus::Proxy<'_>,
+) -> Result<(String, String, String, String), Box<dyn std::error::Error>> {
+    let reply = proxy.call_method("GetClipboardStatus", &()).await?;
+    let status: (String, String, String, String) = reply.body().deserialize()?;
+    Ok(status)
+}
+
+async fn print_clipboard_summary(
+    proxy: &zbus::Proxy<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (backend, _, _, _) = print_clipboard_status(proxy).await?;
+    println!("clipboard: {backend}");
+    Ok(())
+}
+
+async fn print_clipboard_details(
+    proxy: &zbus::Proxy<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (backend, local_offer, remote_offer, last_mime) = print_clipboard_status(proxy).await?;
+    println!("backend: {backend}");
+    println!(
+        "local offer: {}",
+        if local_offer.is_empty() {
+            "none"
+        } else {
+            &local_offer
+        }
+    );
+    println!(
+        "remote offer: {}",
+        if remote_offer.is_empty() {
+            "none"
+        } else {
+            &remote_offer
+        }
+    );
+    println!(
+        "last mime: {}",
+        if last_mime.is_empty() {
+            "none"
+        } else {
+            &last_mime
+        }
+    );
+    Ok(())
 }
 
 async fn print_devices(proxy: &zbus::Proxy<'_>) -> Result<(), Box<dyn std::error::Error>> {

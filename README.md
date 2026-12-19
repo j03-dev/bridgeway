@@ -10,10 +10,10 @@ with the goal of Handoff/AirDrop-like behavior:
 - Screen mirroring / extended display
 - Cross-screen cursor and keyboard (Universal Control)
 
-**Status: Phase 1 + Phase 1.5 + file/image drop (Phase 2).** Identity,
-discovery, TOFU trust, the QUIC mesh, cloud sync of `trusted-devices.json` and
-file/image transfer over QUIC work. Universal Clipboard, casting and desktop UI
-are not implemented yet. See [Roadmap](#roadmap).
+**Status: Phase 1 + Phase 1.5 + Phase 2 (file/image drop and Universal
+Clipboard).** Identity, discovery, TOFU trust, the QUIC mesh, cloud sync of
+`trusted-devices.json`, file/image transfer and clipboard sync over QUIC work.
+Casting and desktop UI are not implemented yet. See [Roadmap](#roadmap).
 
 ## Current status
 
@@ -25,11 +25,11 @@ are not implemented yet. See [Roadmap](#roadmap).
 | TOFU trust store (`trusted-devices.json`) | ✅ Implemented |
 | Rotating HMAC beacon advertised over mDNS | ✅ Implemented |
 | QUIC/mTLS mesh with certificate fingerprint check | ✅ Implemented |
-| Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods + `SendFile` |
-| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send` |
+| Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods + `SendFile` + `GetClipboardStatus` |
+| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send`, `clipboard` |
 | Cloud sync of `trusted-devices.json` | ✅ Google Drive (when GOA grants Drive scope) / Nextcloud/ownCloud/WebDAV |
 | File/image drop over QUIC (`SendFile`, zstd/raw chunks, auto-open) | ✅ Implemented |
-| Universal Clipboard | ⏳ Phase 2 |
+| Universal Clipboard (portal lazy fetch, `wl-clipboard`/file fallback) | ✅ Implemented |
 | GNOME Shell Quick Settings, edge drop zones, Nautilus menu | ⏳ Phase 3 |
 | Window/screen cast, GTK4 viewer | ⏳ Phase 4 |
 | Universal Control / libei | ⏳ Phase 5 |
@@ -89,10 +89,39 @@ are not implemented yet. See [Roadmap](#roadmap).
   sanitized against path traversal) and emits `IncomingFileReceived`. With
   `--show`/`auto_open=true`, video opens with **mpv** and images with
   **Loupe**, falling back to **Totem** when the preferred viewer is missing.
+- **Universal Clipboard**: the daemon watches the local clipboard through one
+  of three backends (`BRIDGEWAY_CLIPBOARD_BACKEND=auto|wl|portal|file`):
+  - **wl-clipboard** (`wl-paste`/`wl-copy`, default when present): works on
+    niri and GNOME Wayland without a portal dialog. It uses `wl-paste --watch`
+    when the compositor supports the data-control protocol (niri) and falls
+    back to polling otherwise (GNOME/Mutter).
+  - **portal** (`org.freedesktop.portal.Clipboard` on a RemoteDesktop
+    session): lazy model. A remote offer is claimed locally with
+    `SetSelection`; the payload is requested from the peer only when a local
+    app pastes (`SelectionTransfer` → `SelectionWrite` →
+    `SelectionWriteDone`). Local copies are read with `SelectionRead`. The
+    portal may show a permission dialog on first use.
+  - **file** (`~/.local/share/bridgeway/clipboard/`, override with
+    `BRIDGEWAY_CLIPBOARD_DIR`): last-resort fallback for headless or minimal
+    sessions with no Wayland clipboard tools.
+
+  Local changes are announced with `ClipboardOffer { offer_id, mime_types,
+  byte_size, sha256 }` (canonical types `text/plain;charset=utf-8`,
+  `text/html`, `image/png`, `image/jpeg`; size/hash cover the primary payload
+  in preference order). The receiver asks for a payload with
+  `ClipboardRequest { offer_id, mime_type }`; the owner opens a
+  unidirectional QUIC stream with a tagged `DataStreamHeader::Clipboard
+  (ClipboardPayloadHeader { offer_id, mime_type, total_bytes })` followed by
+  raw length-prefixed chunks (16 MiB limit). The receiver verifies the
+  primary payload size/hash, applies it locally and suppresses the resulting
+  clipboard echo. Non-portal backends are eager: they fetch the primary type
+  when a remote offer arrives; the portal backend keeps the lazy paste-time
+  fetch.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
-  bidirectional control stream (`bridgeway-proto`); file streams use a
-  `postcard` header frame followed by raw 64 KiB chunks (little-endian `u32`
-  length prefix) or zstd-compressed chunks.
+  bidirectional control stream (`bridgeway-proto`); unidirectional data
+  streams start with a tagged `DataStreamHeader` (`File(FileStreamHeader)` or
+  `Clipboard(ClipboardPayloadHeader)`) followed by raw 64 KiB chunks
+  (little-endian `u32` length prefix) or zstd-compressed chunks.
 
 ## Requirements
 
@@ -101,6 +130,9 @@ are not implemented yet. See [Roadmap](#roadmap).
 - Rust 1.85+ (edition 2024; tested with Rust 1.100).
 - For real accounts: GNOME Online Accounts (`goa-daemon`) with an active
   account. Without GOA, the development fallback below can be used.
+- For clipboard sync: a Wayland session with `wl-clipboard`
+  (`wl-copy`/`wl-paste`), or a desktop portal exposing Clipboard/RemoteDesktop
+  (GNOME). Without either, the file-store fallback is used and logged.
 - LAN multicast DNS should be reachable; for a two-PC test, allow inbound UDP
   on the daemon's advertised port (and mDNS UDP 5353) through the firewall.
 
@@ -142,6 +174,15 @@ Use the **same** `BRIDGEWAY_DEV_ACCOUNT_FINGERPRINT` on every PC you want to
 test together. This fallback is for development only and is not production
 authentication.
 
+Clipboard backend selection is automatic (`wl`, then portal, then file) and
+can be forced for debugging:
+
+```bash
+BRIDGEWAY_CLIPBOARD_BACKEND=wl ./target/release/bridgewayd
+BRIDGEWAY_CLIPBOARD_BACKEND=portal ./target/release/bridgewayd
+BRIDGEWAY_CLIPBOARD_BACKEND=file BRIDGEWAY_CLIPBOARD_DIR=/tmp/bw-clip ./target/release/bridgewayd
+```
+
 ## CLI usage
 
 In another terminal:
@@ -151,6 +192,7 @@ In another terminal:
 ./target/release/bridgewayctl devices
 ./target/release/bridgewayctl revoke <device_id>
 ./target/release/bridgewayctl sync
+./target/release/bridgewayctl clipboard
 # Send a file; --show requests auto-open on the receiver
 ./target/release/bridgewayctl send --to "<device_id or hostname>" ./screenshot.png
 ./target/release/bridgewayctl send --show --to "<device_id or hostname>" ./video.mp4
@@ -162,6 +204,7 @@ Example `status` output once two PCs are connected:
 account: google
 fingerprint: 0123...cdef
 <device_id>  <hostname>  online=true  nearby=true  edge=none
+clipboard: wl-clipboard
 ```
 
 Local data files (under `${XDG_DATA_HOME:-~/.local/share}/bridgeway/`):
@@ -171,6 +214,8 @@ Local data files (under `${XDG_DATA_HOME:-~/.local/share}/bridgeway/`):
 - `trusted-devices.json` — TOFU trust cache document:
   `{ version, devices: [{ device_id, hostname, sha256_cert_fingerprint, last_seen }], revoked: [{ device_id, revoked_at }] }`.
   The legacy plain-array device format is still accepted on load.
+- `clipboard/` — file-store clipboard fallback (`selection.json` + payload
+  files), used only when `BRIDGEWAY_CLIPBOARD_BACKEND=file` or as a fallback.
 
 ## Local D-Bus API
 
@@ -194,6 +239,7 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `SetDeviceEdge` | `(ss)` | `device_id`, one of `left`, `right`, `top`, `bottom`, `none` |
 | `RevokeDevice` | `(s) -> b` | Remove a device from local trust store |
 | `SendFile` | `(ssb) -> s` | `(device_id, file_uri_or_path, auto_open)`; returns `transfer_id` and streams over QUIC in the background |
+| `GetClipboardStatus` | `() -> (ssss)` | `(backend, local_offer_id, remote_offer_id, last_mime_type)` for the Universal Clipboard |
 | `CastWindow` | `(ss) -> s` | Returns `NotSupported` until Phase 4 |
 | `CastScreen` | `(sb) -> s` | Returns `NotSupported` until Phase 4 |
 | `StopSession` | `(s)` | Returns `NotSupported` until Phase 4 |
@@ -216,10 +262,11 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `bridgeway-identity` | Ed25519 identity, key storage, beacon HMAC, TOFU trust store |
 | `bridgeway-net` | mDNS discovery and QUIC/mTLS mesh |
 | `bridgeway-sync` | Cloud `trusted-devices.json` sync (Google Drive, WebDAV/Nextcloud) and merge rules |
-| `bridgeway-daemon` | `bridgewayd` daemon, D-Bus interface and `bridgewayctl` CLI |
+| `bridgeway-clipboard` | Local clipboard backends: portal (lazy), `wl-clipboard` and file store |
+| `bridgeway-daemon` | `bridgewayd` daemon, clipboard coordinator, D-Bus interface and `bridgewayctl` CLI |
 
-Planned crates for later phases: `bridgeway-clipboard`, `bridgeway-media`,
-`bridgeway-viewer`, plus GNOME Shell/Nautilus integrations.
+Planned crates for later phases: `bridgeway-media`, `bridgeway-viewer`, plus
+GNOME Shell/Nautilus integrations.
 
 ## Testing
 
@@ -229,19 +276,22 @@ cargo test --workspace
 ```
 
 The end-to-end local mesh test (two in-process peers discover each other over
-mDNS, complete the QUIC/mTLS handshake, TOFU-trust each other and transfer a
-file) is ignored by default because it needs multicast DNS:
+mDNS, complete the QUIC/mTLS handshake, TOFU-trust each other, transfer a file
+and exchange a clipboard offer/request/payload) is ignored by default because
+it needs multicast DNS:
 
 ```bash
 cargo test -p bridgeway-net --test mesh -- --ignored --nocapture
 ```
 
-File-transfer unit tests (zstd/raw chunk round-trip, filename sanitization,
-truncation cleanup, collision naming) run as part of `cargo test --workspace`
-and can be run alone with:
+File-transfer and clipboard stream unit tests (zstd/raw chunk round-trip,
+filename sanitization, truncation cleanup, collision naming, tagged data
+stream headers, clipboard payload size limits) plus the file-store clipboard
+tests run as part of `cargo test --workspace` and can be run alone with:
 
 ```bash
 cargo test -p bridgeway-net --lib
+cargo test -p bridgeway-clipboard
 ```
 
 The cloud sync crate runs its own mock WebDAV test (merge, push, revocation
@@ -278,7 +328,10 @@ dbus-run-session -- bash -lc '
    first contact.
 6. `bridgewayctl send --to "<device or hostname>" <file>` transfers the file to
    `~/Downloads/Bridgeway/` on the peer; add `--show` to auto-open images/videos.
-7. `bridgewayctl revoke <device_id>` removes local trust and triggers a cloud
+7. Copy text, HTML or an image on one PC; on the other PC, `bridgewayctl
+   clipboard` should show the remote offer and pasting (Ctrl+V) should fetch
+   the payload only at that moment with the portal backend.
+8. `bridgewayctl revoke <device_id>` removes local trust and triggers a cloud
    sync when a backend is available, so other PCs receive the revocation
    tombstone on their next sync. Without cloud sync, revocation stays local.
 
@@ -293,9 +346,11 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
    `appDataFolder`, Nextcloud `/Bridgeway/trusted-devices.json`, WebDAV
    override), revocation tombstones and conflict handling. **Implemented;**
    Google Drive requires a GOA build with `google_files` enabled.
-3. **Phase 2** — File/image drop with auto-open (**done**: QUIC data streams,
-   zstd/raw chunks, `SendFile`, `bridgewayctl send`, mpv/Loupe/Totem auto-open)
-   and Universal Clipboard (portal offers, lazy payload fetch; next).
+3. **Phase 2** — File/image drop with auto-open and Universal Clipboard
+   (**done**: QUIC data streams, zstd/raw chunks, `SendFile`, `bridgewayctl
+   send`, mpv/Loupe/Totem auto-open; clipboard offers/requests/payload streams,
+   portal lazy `SetSelection`/`SelectionTransfer`/`SelectionRead`/
+   `SelectionWrite`, `wl-clipboard` and file-store fallbacks).
 4. **Phase 3** — GNOME Shell Quick Settings, edge drag/drop zones, Nautilus
    menu; niri equivalents through CLI/keybindings.
 5. **Phase 4** — Window/screen capture with ScreenCast + GStreamer encode,
@@ -305,10 +360,17 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
 
 ## Known limitations
 
-- This is a foundation, not yet an AirDrop/Handoff replacement: clipboard,
-  casting and desktop UI are still missing. File transfer has no progress/UI
-  notification yet (CLI + D-Bus signal only); auto-open requires `mpv`,
-  `loupe` or `totem` to be installed.
+- This is a foundation, not yet an AirDrop/Handoff replacement: casting and
+  desktop UI are still missing. File transfer has no progress/UI notification
+  yet (CLI + D-Bus signal only); auto-open requires `mpv`, `loupe` or `totem`
+  to be installed.
+- Clipboard payloads are limited to 16 MiB. The portal backend follows the
+  lazy paste-time fetch but may prompt for a RemoteDesktop/Clipboard session
+  permission on first start (GNOME); the `wl-clipboard` backend is eager for
+  non-portal receivers (it fetches the primary MIME type on offer and applies
+  it with `wl-copy`, so secondary HTML/image types are fetched lazily only by
+  portal receivers), and `wl-paste --watch` falls back to 750 ms polling on
+  compositors without the data-control protocol (GNOME/Mutter).
 - Cloud `trusted-devices.json` is a central trust cache, not an authentication
   authority. Google Drive sync depends on GOA being built with `google_files`
   (disabled by default upstream; e.g. Fedora's GOA 3.58 lacks Drive scope). In

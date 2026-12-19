@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Workspace state and boundaries
-- This is the Bridgeway workspace at `/home/manohy/Projects/bridgeway`. It is a Rust workspace with `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-sync`, `bridgeway-daemon` (`bridgewayd` + `bridgewayctl`).
+- This is the Bridgeway workspace at `/home/manohy/Projects/bridgeway`. It is a Rust workspace with `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-sync`, `bridgeway-clipboard`, `bridgeway-daemon` (`bridgewayd` + `bridgewayctl`).
 - Verified commands from this workspace: `cargo check --workspace --all-targets`, `cargo test --workspace`, and the mDNS/QUIC integration test `cargo test -p bridgeway-net --test mesh -- --ignored`.
 - `bridgewayd` uses `BRIDGEWAY_DEV_ACCOUNT_FINGERPRINT` as a dev-only fallback when GOA is unavailable; do not treat it as production auth.
 - Keep all changes inside this directory. Do not scaffold into sibling project directories or the parent workspace.
@@ -46,17 +46,18 @@
 - E — Universal Control: InputCapture portal traps pointer at shared screen edge; relay relative deltas, scroll, and keycodes via libei (`reis`) over QUIC to PC B's RemoteDesktop portal.
 
 ## Local D-Bus API (`org.bridgeway.Daemon1`)
-- Methods: `GetActiveAccount() -> (bss)`, `SyncAccountDevices() -> u`, `GetAccountDevices() -> a(ssbbs)`, `SetDeviceEdge(s device_id, s edge)`, `SendFile(s device_id, s file_uri, b auto_open) -> s transfer_id`, `CastWindow(s device_id, s window_title) -> s session_id`, `CastScreen(s device_id, b extend_virtual) -> s session_id`, `StopSession(s session_id)`.
+- Methods: `GetActiveAccount() -> (bss)`, `SyncAccountDevices() -> u`, `GetAccountDevices() -> a(ssbbs)`, `SetDeviceEdge(s device_id, s edge)`, `SendFile(s device_id, s file_uri, b auto_open) -> s transfer_id`, `GetClipboardStatus() -> (ssss)`, `CastWindow(s device_id, s window_title) -> s session_id`, `CastScreen(s device_id, b extend_virtual) -> s session_id`, `StopSession(s session_id)`.
+- `GetClipboardStatus` returns `(backend, local_offer_id, remote_offer_id, last_mime_type)`; backend is `starting | wl-clipboard | portal | file-store | unavailable`.
 - Edge values: `left | right | top | bottom | none`. Device tuples are `(device_id, name, is_online, is_nearby, assigned_edge)`.
 - Signals: `DeviceStatusChanged(s device_id, s name, b is_online, b is_nearby)`, `IncomingFileReceived(s from_device, s local_path, s mime_type, b auto_opened)`, `IncomingCastStarted(s session_id, s from_device, s title, s kind)` where kind is `window | screen`.
 - Consumers: CLI/headless first (niri), then GNOME Shell extension and Nautilus extension when running under GNOME.
 
 ## Wire protocol (bridgeway-proto)
 - Stream 0, bidirectional control: `Hello { device_id, beacon_token, capabilities }`, `ClipboardOffer`, `ClipboardRequest { offer_id, mime_type }`, `CastOffer { session_id, kind, title, width, height, codec }`, `CastAck { session_id, accepted }`, `InputEvent { session_id, event_type, x_norm, y_norm, button_or_key, state }`.
-- Unidirectional data streams: `FileStreamHeader { transfer_id, filename, mime_type, total_bytes, auto_open, compression }`, `ClipboardPayloadHeader { offer_id, mime_type, total_bytes }`, `MediaStreamHeader { session_id, codec }`, followed by length-prefixed raw/zstd chunks or RTP/NAL packets.
+- Unidirectional data streams start with a tagged `DataStreamHeader` enum: `File(FileStreamHeader { transfer_id, filename, mime_type, total_bytes, auto_open, compression })` or `Clipboard(ClipboardPayloadHeader { offer_id, mime_type, total_bytes })` (future: `MediaStreamHeader`), followed by length-prefixed raw/zstd chunks or RTP/NAL packets. Clipboard payloads are raw length-prefixed chunks capped at `MAX_CLIPBOARD_BYTES` (16 MiB).
 
 ## Planned workspace layout and stack
-- Rust crates: `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-sync`, `bridgeway-daemon`, `bridgeway-clipboard`, `bridgeway-media`, `bridgeway-viewer`. Currently contains the first six plus the `bridgewayctl` CLI binary; the others are later phases.
+- Rust crates: `bridgeway-proto`, `bridgeway-goa`, `bridgeway-identity`, `bridgeway-net`, `bridgeway-sync`, `bridgeway-clipboard`, `bridgeway-daemon`, `bridgeway-media`, `bridgeway-viewer`. Currently contains the first seven plus the `bridgewayctl` CLI binary; `bridgeway-media`/`bridgeway-viewer` are later phases.
 - Desktop integrations: GJS GNOME Shell extension, Nautilus extension, CLI.
 - Key deps: `tokio`, `quinn`, `rustls`, `rcgen`, `mdns-sd`, `reqwest`, `zbus`, `oo7`, `hmac`, `sha2`, `zstd`, `ashpd`, `reis`, `pipewire`, `gstreamer`, `gstreamer-app`, `gtk4`.
 - Shell UI must show active GOA account, online/nearby PCs, and edge assignments with glowing drop zones; this is optional on niri, where the CLI must expose the same state.
@@ -70,7 +71,7 @@
 6. Phase 5 — Universal Control barriers + EIS/libei handoff.
 
 ## Already-reviewed API gotchas
-- Clipboard portal is not standalone: `org.freedesktop.portal.Clipboard` extends a RemoteDesktop or InputCapture session. Wire `SelectionOwnerChanged` → offer → request → `SelectionRead`/`SelectionWrite` + `SelectionWriteDone`; plan a fallback for non-portal desktops.
+- Clipboard portal is not standalone: `org.freedesktop.portal.Clipboard` extends a RemoteDesktop or InputCapture session. Wire `SelectionOwnerChanged` → offer → request → `SelectionRead`/`SelectionWrite` + `SelectionWriteDone`; a RemoteDesktop permission dialog can appear on first `Start`. Fallbacks implemented: `wl-clipboard` (`wl-paste`/`wl-copy`, watch via data-control on niri or 750 ms polling on GNOME) and file store under `~/.local/share/bridgeway/clipboard/`.
 - ScreenCast does not target an arbitrary PipeWire node ID directly. Use `select_sources` with a WINDOW source and a session/restore token; GNOME Shell maps the specific window. Hiding the source window is Shell-specific.
 - Extended Display is not provided by the portal: it captures, it does not create a virtual monitor. Treat DRM/KMS, virtio, or evdi output as experimental.
 - `reis` is incomplete and subject to change; Phase 5 is a spike, not simple plumbing.
@@ -84,9 +85,10 @@
 - Phase 1 scaffold is in place: GOA fingerprint, Ed25519 identity + keyring/file fallback, TOFU trust store, mDNS beacon, QUIC/mTLS mesh, `org.bridgeway.Daemon1` D-Bus API and `bridgewayctl` (`status`, `devices`, `revoke`, `sync`). The ignored local mesh integration test passes (`cargo test -p bridgeway-net --test mesh -- --ignored`).
 - Phase 1.5 cloud sync implemented in `bridgeway-sync`: Google Drive `appDataFolder` client, Nextcloud/ownCloud/WebDAV backend, `BRIDGEWAY_SYNC_URL` override, tombstones/merge rules, daemon periodic/after-change sync (`BRIDGEWAY_SYNC_INTERVAL_SECS`, default 300), `SyncAccountDevices` D-Bus method and `bridgewayctl sync`. Mock WebDAV test passes (`cargo test -p bridgeway-sync`); live override sync verified on this machine.
 - Phase 2 file/image drop implemented: QUIC unidirectional streams with `FileStreamHeader { transfer_id, filename, mime_type, total_bytes, auto_open, compression }` + 64 KiB length-prefixed chunks (`Compression::None` raw for PNG/JPEG/MP4 and other compressed formats, `Compression::Zstd` chunked zstd otherwise); receiver validates size, sanitizes filename, writes `.part` then renames to `~/Downloads/Bridgeway/` (`BRIDGEWAY_DOWNLOAD_DIR` override, collision suffix), emits `IncomingFileReceived`; daemon auto-opens video with mpv and images with Loupe, Totem fallback; `SendFile` D-Bus method + `bridgewayctl send --to <id|hostname> [--show] <file>`. Unit tests + ignored mesh file-transfer test pass.
+- Phase 2 Universal Clipboard implemented: `bridgeway-clipboard` with portal (ashpd RemoteDesktop+Clipboard, lazy `SetSelection` then `SelectionTransfer`→`SelectionWrite`/`SelectionWriteDone`; `SelectionOwnerChanged`→`SelectionRead`), `wl-clipboard` (`wl-paste --watch` or polling, `wl-copy`), and file-store backends; auto order `wl → portal → file`, override `BRIDGEWAY_CLIPBOARD_BACKEND=auto|wl|portal|file`, `BRIDGEWAY_CLIPBOARD_DIR`. Canonical MIME types (`text/plain;charset=utf-8`, `text/html`, `image/png`, `image/jpeg`), 16 MiB cap, offer `byte_size`/`sha256` cover the primary payload (first in preference order). Tagged `DataStreamHeader::{File,Clipboard}` distinguishes uni streams (wire format broke file-only untagged headers; both peers must run same version). Daemon coordinator publishes local snapshots, claims/requests remote offers (lazy on portal, eager primary fetch on wl/file), verifies size/hash, suppresses echo, exposes `GetClipboardStatus` + `bridgewayctl clipboard` (+ backend in `status`). Unit tests, ignored mesh clipboard exchange, and live `wl-clipboard`/file-store daemon smoke tests pass.
 
 ## Remaining open questions
-- Phase 2 clipboard remains: clipboard portal requires a RemoteDesktop/InputCapture session; need file-based fallback for niri.
+- Phase 2 portal clipboard path was compiled and reviewed but not exercised end-to-end with the interactive RemoteDesktop/Clipboard permission dialog; niri/GNOME `wl-clipboard` and file-store paths were smoke-tested locally. Live two-PC clipboard validation is still pending.
 - Phase 3: GNOME Shell Open-button/notification, edge drop zones and Nautilus integration.
 - Live Google Drive sync validation requires a GOA build with `google_files` enabled and Drive OAuth scope (unavailable on Fedora GOA 3.58). Offline concurrent pushes converge via merge/tombstones but there is no server-side CAS on WebDAV/Drive uploads.
 - Exact GNOME/portal versions and a strict fallback matrix once niri works.

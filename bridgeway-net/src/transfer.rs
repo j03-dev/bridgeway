@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bridgeway_proto::{
-    CHUNK_SIZE, Compression, FileStreamHeader, read_chunk, read_frame, write_chunk, write_frame,
+    CHUNK_SIZE, Compression, DataStreamHeader, FileStreamHeader, read_chunk, read_frame,
+    write_chunk, write_frame,
 };
 use tokio::fs::{self, File};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -155,7 +156,7 @@ where
         auto_open,
         compression,
     };
-    write_frame(writer, &header).await?;
+    write_frame(writer, &DataStreamHeader::File(header.clone())).await?;
 
     let mut file = File::open(path).await?;
     let mut buf = vec![0u8; CHUNK_SIZE];
@@ -190,7 +191,25 @@ pub async fn read_file_stream<R>(reader: &mut R, dest_dir: &Path) -> Result<Rece
 where
     R: AsyncRead + Unpin,
 {
-    let header: FileStreamHeader = read_frame(reader).await?;
+    match read_frame::<_, DataStreamHeader>(reader).await? {
+        DataStreamHeader::File(header) => {
+            read_file_stream_with_header(reader, header, dest_dir).await
+        }
+        DataStreamHeader::Clipboard(_) => Err(NetError::Transfer(
+            "expected a file stream header, got clipboard payload".to_string(),
+        )),
+    }
+}
+
+/// Read file payload chunks after the tagged header was already decoded.
+pub async fn read_file_stream_with_header<R>(
+    reader: &mut R,
+    header: FileStreamHeader,
+    dest_dir: &Path,
+) -> Result<ReceivedFile, NetError>
+where
+    R: AsyncRead + Unpin,
+{
     if header.transfer_id.trim().is_empty() {
         return Err(NetError::Transfer(
             "file stream header has an empty transfer_id".to_string(),
@@ -359,14 +378,14 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         let (mut writer, mut reader) = tokio::io::duplex(4096);
         tokio::spawn(async move {
-            let header = FileStreamHeader {
+            let header = DataStreamHeader::File(FileStreamHeader {
                 transfer_id: "t-1".into(),
                 filename: "../../etc/evil.txt".into(),
                 mime_type: "text/plain".into(),
                 total_bytes: 5,
                 auto_open: false,
                 compression: Compression::None,
-            };
+            });
             write_frame(&mut writer, &header).await.unwrap();
             write_chunk(&mut writer, b"hello").await.unwrap();
             writer.shutdown().await.unwrap();
@@ -384,14 +403,14 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         let (mut writer, mut reader) = tokio::io::duplex(4096);
         tokio::spawn(async move {
-            let header = FileStreamHeader {
+            let header = DataStreamHeader::File(FileStreamHeader {
                 transfer_id: "t-2".into(),
                 filename: "short.txt".into(),
                 mime_type: "text/plain".into(),
                 total_bytes: 10,
                 auto_open: false,
                 compression: Compression::None,
-            };
+            });
             write_frame(&mut writer, &header).await.unwrap();
             write_chunk(&mut writer, b"short").await.unwrap();
             writer.shutdown().await.unwrap();
@@ -410,14 +429,14 @@ mod tests {
             .unwrap();
         let (mut writer, mut reader) = tokio::io::duplex(4096);
         tokio::spawn(async move {
-            let header = FileStreamHeader {
+            let header = DataStreamHeader::File(FileStreamHeader {
                 transfer_id: "t-3".into(),
                 filename: "shot.png".into(),
                 mime_type: "image/png".into(),
                 total_bytes: 3,
                 auto_open: false,
                 compression: Compression::None,
-            };
+            });
             write_frame(&mut writer, &header).await.unwrap();
             write_chunk(&mut writer, b"two").await.unwrap();
             writer.shutdown().await.unwrap();
