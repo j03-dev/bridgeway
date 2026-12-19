@@ -36,6 +36,17 @@ enum Command {
         /// File path or file:// URI to send.
         file: String,
     },
+    /// Share a selected window with a trusted online device.
+    Cast {
+        /// Target device ID or hostname.
+        #[arg(long)]
+        to: String,
+        /// Title displayed to the receiver for the selected window.
+        #[arg(long, default_value = "Shared window")]
+        title: String,
+    },
+    /// Stop an active window cast by session ID.
+    Stop { session_id: String },
 }
 
 #[tokio::main]
@@ -98,6 +109,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "sending {} to {name} ({device_id}) as transfer {transfer_id}",
                 absolute.display()
             );
+        }
+        Command::Cast { to, title } => {
+            let (device_id, name) = resolve_target(&proxy, &to).await?;
+            let reply = proxy
+                .call_method("CastWindow", &(device_id.as_str(), title.as_str()))
+                .await?;
+            let session_id: String = reply.body().deserialize()?;
+            println!("sharing a window with {name} ({device_id}) as session {session_id}");
+        }
+        Command::Stop { session_id } => {
+            proxy
+                .call_method("StopSession", &(session_id.as_str(),))
+                .await?;
+            println!("stopped cast session {session_id}");
         }
     }
     Ok(())
@@ -205,4 +230,33 @@ async fn print_devices(proxy: &zbus::Proxy<'_>) -> Result<(), Box<dyn std::error
         println!("{device_id}  {name}  online={online}  nearby={nearby}  edge={edge}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn parses_cast_and_stop_commands() {
+        let cast = Cli::try_parse_from([
+            "bridgewayctl",
+            "cast",
+            "--to",
+            "Laptop-B",
+            "--title",
+            "Editor",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cast.command,
+            Some(Command::Cast { to, title }) if to == "Laptop-B" && title == "Editor"
+        ));
+
+        let stop = Cli::try_parse_from(["bridgewayctl", "stop", "cast-session"]).unwrap();
+        assert!(matches!(
+            stop.command,
+            Some(Command::Stop { session_id }) if session_id == "cast-session"
+        ));
+    }
 }

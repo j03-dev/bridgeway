@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use bridgeway_identity::{DeviceIdentity, TrustStore, cert_fingerprint, generate_key_material};
 use bridgeway_net::{
-    IncomingClipboardFile, IncomingClipboardOffer, IncomingClipboardPayload, Mesh, MeshConfig,
+    IncomingCastAnswer, IncomingCastInputEvent, IncomingCastOffer, IncomingClipboardFile,
+    IncomingClipboardOffer, IncomingClipboardPayload, IncomingMediaChunk, Mesh, MeshConfig,
     MeshEvent, PeerInfo,
 };
+use bridgeway_proto::{CastKind, InputEventType};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -132,6 +134,144 @@ async fn wait_clipboard_files(
     .expect("timed out waiting for clipboard files")
 }
 
+async fn wait_cast_offer(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) -> IncomingCastOffer {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::IncomingCastOffer(offer))
+                    if offer.from_device == expected_from
+                        && offer.session_id == expected_session =>
+                {
+                    return offer;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for cast offer")
+}
+
+async fn wait_cast_answer(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) -> IncomingCastAnswer {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::CastAnswer(answer))
+                    if answer.from_device == expected_from
+                        && answer.session_id == expected_session =>
+                {
+                    return answer;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for cast answer")
+}
+
+async fn wait_cast_input(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) -> IncomingCastInputEvent {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::CastInputEvent(event))
+                    if event.from_device == expected_from
+                        && event.session_id == expected_session =>
+                {
+                    return event;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for cast input")
+}
+
+async fn wait_media_chunk(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) -> IncomingMediaChunk {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::MediaChunk(chunk))
+                    if chunk.from_device == expected_from
+                        && chunk.session_id == expected_session =>
+                {
+                    return chunk;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for media chunk")
+}
+
+async fn wait_media_end(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::MediaStreamEnded(ended))
+                    if ended.from_device == expected_from
+                        && ended.session_id == expected_session =>
+                {
+                    return;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for media stream end")
+}
+
+async fn wait_cast_stopped(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::CastStopped(stopped))
+                    if stopped.from_device == expected_from
+                        && stopped.session_id == expected_session =>
+                {
+                    return;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for cast stop")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires multicast DNS on the local network"]
 async fn two_peers_discover_and_connect() {
@@ -177,6 +317,24 @@ async fn two_peers_discover_and_connect() {
 
     assert!(trust_a.lock().await.is_trusted(&b_fp));
     assert!(trust_b.lock().await.is_trusted(&a_fp));
+
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert!(
+        mesh_a
+            .peers()
+            .await
+            .iter()
+            .any(|peer| peer.device_id == "bbbbbbbbbbbbbbbb" && peer.online),
+        "peer A marked peer B offline after an idle period"
+    );
+    assert!(
+        mesh_b
+            .peers()
+            .await
+            .iter()
+            .any(|peer| peer.device_id == "aaaaaaaaaaaaaaaa" && peer.online),
+        "peer B marked peer A offline after an idle period"
+    );
 
     let source_dir = tempfile::tempdir().unwrap();
     let source_path = source_dir.path().join("hello.txt");
@@ -277,6 +435,210 @@ async fn two_peers_discover_and_connect() {
         second_data
     );
 
-    mesh_a.shutdown();
+    mesh_a
+        .offer_cast(
+            "bbbbbbbbbbbbbbbb",
+            "cast-rejected".to_string(),
+            CastKind::Window,
+            "Editor".to_string(),
+            1280,
+            720,
+            "video/x-h264".to_string(),
+        )
+        .await
+        .expect("offer rejected cast");
+    let rejected_offer = wait_cast_offer(&mut rx_b, "aaaaaaaaaaaaaaaa", "cast-rejected").await;
+    assert_eq!(rejected_offer.kind, CastKind::Window);
+    mesh_b
+        .answer_cast("aaaaaaaaaaaaaaaa", "cast-rejected", false)
+        .await
+        .expect("reject cast");
+    let rejected = wait_cast_answer(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-rejected").await;
+    assert!(!rejected.accepted);
+    assert!(
+        mesh_b
+            .send_cast_input(
+                "aaaaaaaaaaaaaaaa",
+                "cast-rejected",
+                InputEventType::Key,
+                0.5,
+                0.5,
+                0x61,
+                1,
+            )
+            .await
+            .is_err(),
+        "rejected casts must not relay input"
+    );
+
+    mesh_a
+        .offer_cast(
+            "bbbbbbbbbbbbbbbb",
+            "cast-active".to_string(),
+            CastKind::Window,
+            "Editor".to_string(),
+            1280,
+            720,
+            "video/x-h264".to_string(),
+        )
+        .await
+        .expect("offer active cast");
+    let _ = wait_cast_offer(&mut rx_b, "aaaaaaaaaaaaaaaa", "cast-active").await;
+    assert!(
+        mesh_a
+            .open_media_stream("bbbbbbbbbbbbbbbb", "cast-active")
+            .await
+            .is_err(),
+        "media must not start before receiver acceptance"
+    );
+    mesh_b
+        .answer_cast("aaaaaaaaaaaaaaaa", "cast-active", true)
+        .await
+        .expect("accept cast");
+    let accepted = wait_cast_answer(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-active").await;
+    assert!(accepted.accepted);
+
+    assert!(
+        mesh_a
+            .send_cast_input(
+                "bbbbbbbbbbbbbbbb",
+                "cast-active",
+                InputEventType::Key,
+                0.5,
+                0.5,
+                0x61,
+                1,
+            )
+            .await
+            .is_err(),
+        "the source side must not originate viewer input"
+    );
+    mesh_b
+        .send_cast_input(
+            "aaaaaaaaaaaaaaaa",
+            "cast-active",
+            InputEventType::Key,
+            0.5,
+            0.5,
+            0x61,
+            1,
+        )
+        .await
+        .expect("send viewer input to source");
+    let input = wait_cast_input(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-active").await;
+    assert_eq!(input.event_type, InputEventType::Key);
+    assert_eq!(input.button_or_key, 0x61);
+    assert_eq!(input.state, 1);
+    assert!(
+        mesh_b
+            .send_cast_input(
+                "aaaaaaaaaaaaaaaa",
+                "cast-active",
+                InputEventType::Motion,
+                1.5,
+                0.5,
+                0,
+                0,
+            )
+            .await
+            .is_err(),
+        "input coordinates outside [0, 1] must be rejected"
+    );
+
+    let mut media = mesh_a
+        .open_media_stream("bbbbbbbbbbbbbbbb", "cast-active")
+        .await
+        .expect("open accepted cast media stream");
+    media
+        .write_chunk(b"h264-packet-1")
+        .await
+        .expect("write packet 1");
+    media
+        .write_chunk(b"h264-packet-2")
+        .await
+        .expect("write packet 2");
+    media.finish().expect("finish media stream");
+    let packet_1 = wait_media_chunk(&mut rx_b, "aaaaaaaaaaaaaaaa", "cast-active").await;
+    let packet_2 = wait_media_chunk(&mut rx_b, "aaaaaaaaaaaaaaaa", "cast-active").await;
+    assert_eq!(packet_1.data, b"h264-packet-1");
+    assert_eq!(packet_2.data, b"h264-packet-2");
+    wait_media_end(&mut rx_b, "aaaaaaaaaaaaaaaa", "cast-active").await;
+
+    mesh_b
+        .stop_cast("aaaaaaaaaaaaaaaa", "cast-active")
+        .await
+        .expect("stop cast from receiver");
+    wait_cast_stopped(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-active").await;
+    assert!(
+        mesh_b
+            .send_cast_input(
+                "aaaaaaaaaaaaaaaa",
+                "cast-active",
+                InputEventType::Key,
+                0.5,
+                0.5,
+                0x61,
+                1,
+            )
+            .await
+            .is_err(),
+        "stopped casts must not relay input"
+    );
+
+    mesh_a
+        .offer_cast(
+            "bbbbbbbbbbbbbbbb",
+            "cast-cancel".to_string(),
+            CastKind::Window,
+            "Editor".to_string(),
+            1280,
+            720,
+            "video/x-h264".to_string(),
+        )
+        .await
+        .expect("offer cancellable cast");
+    let _ = wait_cast_offer(&mut rx_b, "aaaaaaaaaaaaaaaa", "cast-cancel").await;
+    mesh_b
+        .answer_cast("aaaaaaaaaaaaaaaa", "cast-cancel", true)
+        .await
+        .expect("accept cancellable cast");
+    let accepted = wait_cast_answer(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-cancel").await;
+    assert!(accepted.accepted);
+    let mut media = mesh_a
+        .open_media_stream("bbbbbbbbbbbbbbbb", "cast-cancel")
+        .await
+        .expect("open cancellable media stream");
+    mesh_b
+        .stop_cast("aaaaaaaaaaaaaaaa", "cast-cancel")
+        .await
+        .expect("stop cast during media stream");
+    wait_cast_stopped(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-cancel").await;
+    assert!(
+        media.write_chunk(b"after stop").await.is_err(),
+        "stopping a cast must cancel its media writer"
+    );
+
+    mesh_a
+        .offer_cast(
+            "bbbbbbbbbbbbbbbb",
+            "cast-disconnect".to_string(),
+            CastKind::Window,
+            "Editor".to_string(),
+            1280,
+            720,
+            "video/x-h264".to_string(),
+        )
+        .await
+        .expect("offer disconnect cast");
+    let _ = wait_cast_offer(&mut rx_b, "aaaaaaaaaaaaaaaa", "cast-disconnect").await;
+    mesh_b
+        .answer_cast("aaaaaaaaaaaaaaaa", "cast-disconnect", true)
+        .await
+        .expect("accept disconnect cast");
+    let accepted = wait_cast_answer(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-disconnect").await;
+    assert!(accepted.accepted);
     mesh_b.shutdown();
+    wait_cast_stopped(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-disconnect").await;
+
+    mesh_a.shutdown();
 }

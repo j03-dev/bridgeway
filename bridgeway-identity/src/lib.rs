@@ -257,12 +257,12 @@ pub fn stable_device_id(hostname: &str) -> String {
 }
 
 fn hostname() -> String {
-    // `HOSTNAME` is a shell variable, not always exported, and `/etc/hostname`
-    // can be empty. Try the usual sources in order and ignore blank values.
+    // Prefer the machine's configured local name over a possibly network-derived
+    // shell HOSTNAME value, and ignore blank sources.
     first_non_empty([
-        std::env::var("HOSTNAME").ok(),
         std::fs::read_to_string("/etc/hostname").ok(),
         std::fs::read_to_string("/proc/sys/kernel/hostname").ok(),
+        std::env::var("HOSTNAME").ok(),
     ])
     .unwrap_or_else(|| "unknown".to_string())
 }
@@ -575,6 +575,18 @@ mod tests {
             Some("laptop-a".to_string())
         );
         assert_eq!(first_non_empty([None, Some("  ".to_string())]), None);
+    }
+
+    #[test]
+    fn local_hostname_is_preferred_over_environment_hostname() {
+        assert_eq!(
+            first_non_empty([
+                Some("workstation-a".to_string()),
+                Some("kernel-name".to_string()),
+                Some("customer.isp.example".to_string()),
+            ]),
+            Some("workstation-a".to_string())
+        );
     }
 
     #[test]

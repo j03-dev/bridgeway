@@ -219,6 +219,9 @@ where
         DataStreamHeader::ClipboardFile(_) => Err(NetError::Transfer(
             "expected a file stream header, got clipboard file".to_string(),
         )),
+        DataStreamHeader::Media(_) => Err(NetError::Transfer(
+            "expected a file stream header, got media".to_string(),
+        )),
     }
 }
 

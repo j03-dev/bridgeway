@@ -1,5 +1,7 @@
 //! Local D-Bus API (`org.bridgeway.Daemon1`) for Bridgeway.
 
+pub mod cast;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,6 +9,7 @@ use std::sync::Arc;
 use bridgeway_identity::TrustStore;
 use bridgeway_net::{Mesh, PeerInfo};
 use bridgeway_sync::SyncClient;
+use cast::{CastError, CastManager};
 use tokio::sync::{Mutex, Notify, RwLock};
 use zbus::interface;
 
@@ -57,6 +60,7 @@ pub struct Daemon {
     pub sync: Option<Arc<SyncClient>>,
     pub sync_notify: Arc<Notify>,
     pub mesh: Arc<Mesh>,
+    pub casts: CastManager,
     pub clipboard: Arc<RwLock<ClipboardStatus>>,
 }
 
@@ -125,6 +129,7 @@ impl Daemon {
                             .map(|d| d.hostname.clone())
                     })
                     .unwrap_or_default();
+                let name = device_label(&name, &device_id);
                 let online = peer.map(|p| p.online).unwrap_or(false);
                 let nearby = peer.map(|p| p.nearby).unwrap_or(false);
                 let edge = edges
@@ -209,12 +214,14 @@ impl Daemon {
 
     async fn cast_window(
         &self,
-        _device_id: String,
-        _window_title: String,
+        device_id: String,
+        window_title: String,
     ) -> zbus::fdo::Result<String> {
-        Err(zbus::fdo::Error::NotSupported(
-            "window casting arrives in Phase 4".to_string(),
-        ))
+        validate_cast_window_args(&device_id, &window_title)?;
+        self.casts
+            .start_window_cast(&device_id, window_title)
+            .await
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
     async fn cast_screen(
@@ -227,10 +234,14 @@ impl Daemon {
         ))
     }
 
-    async fn stop_session(&self, _session_id: String) -> zbus::fdo::Result<()> {
-        Err(zbus::fdo::Error::NotSupported(
-            "casting sessions arrive in Phase 4".to_string(),
-        ))
+    async fn stop_session(&self, session_id: String) -> zbus::fdo::Result<()> {
+        self.casts
+            .stop_session(&session_id)
+            .await
+            .map_err(|err| match err {
+                CastError::UnknownSession(_) => zbus::fdo::Error::InvalidArgs(err.to_string()),
+                _ => zbus::fdo::Error::Failed(err.to_string()),
+            })
     }
 
     #[zbus(signal)]
@@ -259,6 +270,43 @@ impl Daemon {
         title: String,
         kind: String,
     ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn cast_session_changed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        session_id: String,
+        device_id: String,
+        state: String,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn cast_input_status(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        session_id: String,
+        device_id: String,
+        keyboard_available: bool,
+        pointer_available: bool,
+        detail: String,
+    ) -> zbus::Result<()>;
+}
+
+fn validate_cast_window_args(device_id: &str, window_title: &str) -> zbus::fdo::Result<()> {
+    if device_id.trim().is_empty() || window_title.len() > 1024 {
+        return Err(zbus::fdo::Error::InvalidArgs(
+            "invalid target device or window title".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn device_label(hostname: &str, device_id: &str) -> String {
+    let name = if hostname.trim().is_empty() {
+        "Bridgeway PC"
+    } else {
+        hostname.trim()
+    };
+    let short_id: String = device_id.chars().take(8).collect();
+    format!("{name} · {short_id}")
 }
 
 fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
@@ -284,7 +332,19 @@ fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_file_uri;
+    use super::{device_label, resolve_file_uri, validate_cast_window_args};
+
+    #[test]
+    fn device_labels_disambiguate_pcs_with_the_same_hostname() {
+        assert_eq!(
+            device_label("customer.isp.example", "33e21e1c0e353914"),
+            "customer.isp.example · 33e21e1c"
+        );
+        assert_eq!(
+            device_label("", "7ab4dc201d23c36b"),
+            "Bridgeway PC · 7ab4dc20"
+        );
+    }
 
     #[test]
     fn resolves_file_uris_and_plain_paths() {
@@ -298,5 +358,12 @@ mod tests {
         );
         assert!(resolve_file_uri("").is_err());
         assert!(resolve_file_uri("https://example.com/file").is_err());
+    }
+
+    #[test]
+    fn validates_cast_window_dbus_arguments() {
+        assert!(validate_cast_window_args("device-1", "Editor").is_ok());
+        assert!(validate_cast_window_args("", "Editor").is_err());
+        assert!(validate_cast_window_args("device-1", &"x".repeat(1025)).is_err());
     }
 }
