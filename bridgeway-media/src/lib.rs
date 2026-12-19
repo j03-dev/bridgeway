@@ -19,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdout, Command};
 
 const VIDEO_BITRATE_KBPS: u32 = 12_000;
+const DEFAULT_VIRTUAL_MONITOR_SIZE: (u32, u32) = (1920, 1080);
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
@@ -350,20 +351,7 @@ impl CaptureSession {
             let stream = response.streams().first().ok_or_else(|| {
                 MediaError::Unavailable("portal selected no capture stream".to_string())
             })?;
-            let (width, height) = stream.size().ok_or_else(|| {
-                MediaError::Unavailable("portal did not provide capture dimensions".to_string())
-            })?;
-            let width = u32::try_from(width).map_err(|_| {
-                MediaError::Unavailable("portal returned invalid capture width".to_string())
-            })?;
-            let height = u32::try_from(height).map_err(|_| {
-                MediaError::Unavailable("portal returned invalid capture height".to_string())
-            })?;
-            if width == 0 || height == 0 {
-                return Err(MediaError::Unavailable(
-                    "portal returned empty capture dimensions".to_string(),
-                ));
-            }
+            let (width, height) = capture_dimensions(stream.size(), source)?;
             let node_id = stream.pipe_wire_node_id();
             let pipewire_fd = portal
                 .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -380,14 +368,19 @@ impl CaptureSession {
                 return Err(err);
             }
         };
-        let (child, stdout) =
-            match spawn_pipeline(pipewire_fd.as_fd().as_raw_fd(), node_id, encoder) {
-                Ok(child) => child,
-                Err(err) => {
-                    let _ = session.close().await;
-                    return Err(err);
-                }
-            };
+        let (child, stdout) = match spawn_pipeline(
+            pipewire_fd.as_fd().as_raw_fd(),
+            node_id,
+            width,
+            height,
+            encoder,
+        ) {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = session.close().await;
+                return Err(err);
+            }
+        };
         tracing::info!(
             node_id,
             width,
@@ -468,6 +461,37 @@ fn ensure_capture_source_available(
     )))
 }
 
+fn capture_dimensions(
+    stream_size: Option<(i32, i32)>,
+    source: SourceType,
+) -> Result<(u32, u32), MediaError> {
+    let Some((width, height)) = stream_size else {
+        if source == SourceType::VIRTUAL {
+            tracing::warn!(
+                width = DEFAULT_VIRTUAL_MONITOR_SIZE.0,
+                height = DEFAULT_VIRTUAL_MONITOR_SIZE.1,
+                "ScreenCast portal omitted virtual-monitor dimensions; using a scaled default"
+            );
+            return Ok(DEFAULT_VIRTUAL_MONITOR_SIZE);
+        }
+        return Err(MediaError::Unavailable(
+            "portal did not provide capture dimensions".to_string(),
+        ));
+    };
+    let width = u32::try_from(width).map_err(|_| {
+        MediaError::Unavailable("portal returned invalid capture width".to_string())
+    })?;
+    let height = u32::try_from(height).map_err(|_| {
+        MediaError::Unavailable("portal returned invalid capture height".to_string())
+    })?;
+    if width == 0 || height == 0 {
+        return Err(MediaError::Unavailable(
+            "portal returned empty capture dimensions".to_string(),
+        ));
+    }
+    Ok((width, height))
+}
+
 async fn probe_encoder() -> Result<H264Encoder, MediaError> {
     let version = Command::new("gst-launch-1.0")
         .arg("--version")
@@ -481,7 +505,13 @@ async fn probe_encoder() -> Result<H264Encoder, MediaError> {
             "gst-launch-1.0 failed its version check".to_string(),
         ));
     }
-    for element in ["pipewiresrc", "videoconvert", "h264parse", "fdsink"] {
+    for element in [
+        "pipewiresrc",
+        "videoconvert",
+        "videoscale",
+        "h264parse",
+        "fdsink",
+    ] {
         if !plugin_available(element).await {
             return Err(MediaError::Unavailable(format!(
                 "required GStreamer element {element} is not installed"
@@ -519,6 +549,8 @@ fn choose_encoder(
 fn spawn_pipeline(
     pipewire_fd: i32,
     node_id: u32,
+    width: u32,
+    height: u32,
     encoder: H264Encoder,
 ) -> Result<(Child, ChildStdout), MediaError> {
     let mut command = Command::new("gst-launch-1.0");
@@ -537,10 +569,14 @@ fn spawn_pipeline(
             "!",
             "videoconvert",
             "!",
-            "video/x-raw,format=NV12",
+            "videoscale",
             "!",
-            encoder.element(),
         ])
+        .arg(format!(
+            "video/x-raw,format=NV12,width={width},height={height}"
+        ))
+        .arg("!")
+        .arg(encoder.element())
         .arg(format!("bitrate={VIDEO_BITRATE_KBPS}"));
     match encoder {
         H264Encoder::Vaapi => {
@@ -630,8 +666,9 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     use super::{
-        EncodedOutput, H264Encoder, InputCapabilities, MediaError, choose_encoder,
-        ensure_capture_source_available, screen_capture_source, virtual_monitor_capability,
+        DEFAULT_VIRTUAL_MONITOR_SIZE, EncodedOutput, H264Encoder, InputCapabilities, MediaError,
+        capture_dimensions, choose_encoder, ensure_capture_source_available, screen_capture_source,
+        virtual_monitor_capability,
     };
     use ashpd::desktop::screencast::SourceType;
 
@@ -690,6 +727,31 @@ mod tests {
 
         assert!(error.to_string().contains("virtual-monitor capture"));
         assert!(error.to_string().contains("AvailableSourceTypes=3"));
+    }
+
+    #[test]
+    fn virtual_capture_uses_default_size_when_portal_omits_dimensions() {
+        assert_eq!(
+            capture_dimensions(None, SourceType::VIRTUAL).unwrap(),
+            DEFAULT_VIRTUAL_MONITOR_SIZE
+        );
+    }
+
+    #[test]
+    fn capture_uses_portal_size_when_available() {
+        assert_eq!(
+            capture_dimensions(Some((2560, 1440)), SourceType::VIRTUAL).unwrap(),
+            (2560, 1440)
+        );
+    }
+
+    #[test]
+    fn non_virtual_capture_still_requires_portal_dimensions() {
+        assert!(matches!(
+            capture_dimensions(None, SourceType::WINDOW),
+            Err(MediaError::Unavailable(message))
+                if message == "portal did not provide capture dimensions"
+        ));
     }
 
     #[test]
