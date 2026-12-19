@@ -1,25 +1,23 @@
 # Bridgeway GNOME Shell extension
 
-Build the daemon and the GTK-enabled viewer from the workspace root:
+From a logged-in GNOME session, run the installer from the workspace root on
+both PCs:
 
 ```bash
-cargo build --release -p bridgeway-daemon -p bridgeway-viewer --features bridgeway-viewer/gtk-ui
+./install.sh
 ```
 
-The viewer requires GTK4 development libraries at build time and `gst-launch-1.0`,
-`gst-inspect-1.0`, PipeWire/GStreamer elements, and an H.264 decoder at runtime.
-The source PC also needs either the GStreamer `vah264enc` or `x264enc` encoder.
-The daemon looks for `bridgeway-viewer` beside itself; set
-`BRIDGEWAY_VIEWER_PATH` to override that location.
+The installer builds the daemon, CLI, and GTK viewer; installs them under
+`~/.local/bin`; and installs and enables the GNOME Shell extension. It does not
+install or start a daemon service, install operating-system packages, or require
+`sudo`. Start Bridgeway manually in a terminal on both PCs with
+`~/.local/bin/bridgewayd` and leave it running while casting. The build requires
+Cargo, GTK4 and Graphene development libraries, and `pkg-config`.
 
-Install the extension files in the standard per-user extension directory, then
-enable it:
-
-```bash
-install -d "$HOME/.local/share/gnome-shell/extensions/bridgeway@bridgeway.local"
-cp gnome-extension/metadata.json gnome-extension/extension.js "$HOME/.local/share/gnome-shell/extensions/bridgeway@bridgeway.local/"
-gnome-extensions enable bridgeway@bridgeway.local
-```
+Window casting also needs `gst-launch-1.0`, `gst-inspect-1.0`, PipeWire/GStreamer
+elements, and an H.264 decoder at runtime. The source PC needs either the
+GStreamer `vah264enc` or `x264enc` encoder. If the extension menu does not appear
+after installation, log out and back in to GNOME.
 
 Focus the source window, open **Bridgeway → Share a Window…**, and choose an
 online trusted PC. The ScreenCast portal opens on the source PC; choose that
