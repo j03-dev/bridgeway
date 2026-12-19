@@ -94,16 +94,24 @@ fn normalize_pointer(
         || !widget_height.is_finite()
         || widget_width <= 0.0
         || widget_height <= 0.0
-        || x < 0.0
-        || y < 0.0
-        || x >= widget_width
-        || y >= widget_height
         || frame_width == 0
         || frame_height == 0
     {
         return None;
     }
-    Some(((x / widget_width) as f32, (y / widget_height) as f32))
+    let scale =
+        (widget_width / f64::from(frame_width)).min(widget_height / f64::from(frame_height));
+    let image_width = f64::from(frame_width) * scale;
+    let image_height = f64::from(frame_height) * scale;
+    let left = (widget_width - image_width) / 2.0;
+    let top = (widget_height - image_height) / 2.0;
+    if x < left || y < top || x >= left + image_width || y >= top + image_height {
+        return None;
+    }
+    Some((
+        ((x - left) / image_width) as f32,
+        ((y - top) / image_height) as f32,
+    ))
 }
 
 #[cfg(any(feature = "gtk-ui", test))]
@@ -237,7 +245,7 @@ pub mod gtk_ui {
                 .default_height(viewer_height as i32)
                 .build();
             let picture = gtk4::Picture::new();
-            picture.set_keep_aspect_ratio(false);
+            picture.set_keep_aspect_ratio(true);
             picture.set_focusable(true);
             picture.set_hexpand(true);
             picture.set_vexpand(true);
@@ -572,15 +580,20 @@ mod tests {
     }
 
     #[test]
-    fn normalized_pointer_tracks_a_filled_viewer() {
+    fn normalized_pointer_maps_through_a_letterboxed_image() {
         assert_eq!(
-            normalize_pointer(500.0, 250.0, 1000.0, 500.0, 1920, 1080),
+            normalize_pointer(500.0, 500.0, 1000.0, 1000.0, 1920, 1080),
             Some((0.5, 0.5))
         );
         assert_eq!(
-            normalize_pointer(10.0, 250.0, 1000.0, 500.0, 1920, 1080),
-            Some((0.01, 0.5))
+            normalize_pointer(500.0, 100.0, 1000.0, 1000.0, 1920, 1080),
+            None
         );
+        assert_eq!(
+            normalize_pointer(500.0, 218.75, 1000.0, 1000.0, 1920, 1080),
+            Some((0.5, 0.0))
+        );
+        assert_eq!(normalize_pointer(50.0, 250.0, 1000.0, 500.0, 4, 3), None);
         assert_eq!(
             normalize_pointer(f64::NAN, 250.0, 1000.0, 500.0, 1920, 1080),
             None

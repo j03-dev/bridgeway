@@ -19,6 +19,18 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdout, Command};
 
 const VIDEO_BITRATE_KBPS: u32 = 12_000;
+const VIDEO_MAX_BITRATE_KBPS: u32 = 50_000;
+const VIDEO_REFERENCE_PIXELS: u64 = 1920 * 1080;
+
+fn video_bitrate_kbps(width: u32, height: u32) -> u32 {
+    let pixels = u64::from(width) * u64::from(height);
+    let scaled_bitrate = u64::from(VIDEO_BITRATE_KBPS)
+        .saturating_mul(pixels)
+        .div_ceil(VIDEO_REFERENCE_PIXELS);
+    u32::try_from(scaled_bitrate)
+        .unwrap_or(VIDEO_MAX_BITRATE_KBPS)
+        .clamp(VIDEO_BITRATE_KBPS, VIDEO_MAX_BITRATE_KBPS)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
@@ -337,11 +349,13 @@ impl CaptureSession {
                 return Err(err);
             }
         };
+        let bitrate_kbps = video_bitrate_kbps(width, height);
         let (child, stdout) = match spawn_pipeline(
             pipewire_fd.as_fd().as_raw_fd(),
             node_id,
             width,
             height,
+            bitrate_kbps,
             encoder,
         ) {
             Ok(child) => child,
@@ -354,6 +368,7 @@ impl CaptureSession {
             node_id,
             width,
             height,
+            bitrate_kbps,
             ?encoder,
             ?source,
             "portal capture started"
@@ -425,23 +440,21 @@ fn capture_dimensions(
     stream_size: Option<(i32, i32)>,
     preferred_dimensions: Option<(u32, u32)>,
 ) -> Result<(u32, u32), MediaError> {
-    let dimensions = match preferred_dimensions {
-        Some(dimensions) => dimensions,
-        None => {
-            let Some((width, height)) = stream_size else {
-                return Err(MediaError::Unavailable(
-                    "portal did not provide capture dimensions".to_string(),
-                ));
-            };
-            (
-                u32::try_from(width).map_err(|_| {
-                    MediaError::Unavailable("portal returned invalid capture width".to_string())
-                })?,
-                u32::try_from(height).map_err(|_| {
-                    MediaError::Unavailable("portal returned invalid capture height".to_string())
-                })?,
-            )
-        }
+    let dimensions = if let Some((width, height)) = stream_size {
+        (
+            u32::try_from(width).map_err(|_| {
+                MediaError::Unavailable("portal returned invalid capture width".to_string())
+            })?,
+            u32::try_from(height).map_err(|_| {
+                MediaError::Unavailable("portal returned invalid capture height".to_string())
+            })?,
+        )
+    } else if let Some(dimensions) = preferred_dimensions {
+        dimensions
+    } else {
+        return Err(MediaError::Unavailable(
+            "portal did not provide capture dimensions".to_string(),
+        ));
     };
     let (width, height) = dimensions;
     if width == 0
@@ -516,6 +529,7 @@ fn spawn_pipeline(
     node_id: u32,
     width: u32,
     height: u32,
+    bitrate_kbps: u32,
     encoder: H264Encoder,
 ) -> Result<(Child, ChildStdout), MediaError> {
     let mut command = Command::new("gst-launch-1.0");
@@ -542,7 +556,7 @@ fn spawn_pipeline(
         ))
         .arg("!")
         .arg(encoder.element())
-        .arg(format!("bitrate={VIDEO_BITRATE_KBPS}"));
+        .arg(format!("bitrate={bitrate_kbps}"));
     match encoder {
         H264Encoder::Vaapi => {
             command.arg("b-frames=0");
@@ -632,7 +646,7 @@ mod tests {
 
     use super::{
         EncodedOutput, H264Encoder, InputCapabilities, MediaError, capture_dimensions,
-        choose_encoder,
+        choose_encoder, video_bitrate_kbps,
     };
 
     #[test]
@@ -653,10 +667,10 @@ mod tests {
     }
 
     #[test]
-    fn focused_window_dimensions_override_portal_dimensions() {
+    fn portal_dimensions_take_priority_over_logical_window_geometry() {
         assert_eq!(
             capture_dimensions(Some((1920, 1080)), Some((800, 600))).unwrap(),
-            (800, 600)
+            (1920, 1080)
         );
     }
 
@@ -670,8 +684,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_focused_window_dimensions() {
-        assert!(capture_dimensions(Some((1920, 1080)), Some((0, 600))).is_err());
-        assert!(capture_dimensions(Some((1920, 1080)), Some((16_384, 16_384))).is_err());
+        assert!(capture_dimensions(None, Some((0, 600))).is_err());
+        assert!(capture_dimensions(None, Some((16_384, 16_384))).is_err());
     }
 
     #[test]
@@ -682,6 +696,14 @@ mod tests {
             choose_encoder(false, false),
             Err(MediaError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn encoder_bitrate_scales_with_capture_resolution_and_is_capped() {
+        assert_eq!(video_bitrate_kbps(1280, 720), 12_000);
+        assert_eq!(video_bitrate_kbps(1920, 1080), 12_000);
+        assert_eq!(video_bitrate_kbps(2560, 1440), 21_334);
+        assert_eq!(video_bitrate_kbps(16_384, 1024), 50_000);
     }
 
     #[test]
