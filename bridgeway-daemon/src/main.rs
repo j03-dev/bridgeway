@@ -8,6 +8,7 @@ use std::time::Duration;
 
 mod clipboard;
 
+use bridgeway_daemon::cast::CastManager;
 use bridgeway_daemon::{BUS_NAME, ClipboardStatus, Daemon, INTERFACE, OBJECT_PATH};
 use bridgeway_goa::{Account, active_account};
 use bridgeway_identity::{TrustStore, load_or_create_identity};
@@ -69,6 +70,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let peers = Arc::new(RwLock::new(HashMap::new()));
     let edges = Arc::new(Mutex::new(HashMap::new()));
     let clipboard_status = Arc::new(RwLock::new(ClipboardStatus::default()));
+    let casts = CastManager::new(mesh.clone());
     if let Some(sync) = sync.clone() {
         spawn_sync_loop(sync, trust.clone(), sync_notify.clone());
     }
@@ -85,6 +87,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         sync,
         sync_notify: sync_notify.clone(),
         mesh: mesh.clone(),
+        casts: casts.clone(),
         clipboard: clipboard_status.clone(),
     };
 
@@ -93,6 +96,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .serve_at(OBJECT_PATH, daemon)
         .build()
         .await?;
+    casts.set_bus_connection(conn.clone());
 
     let (clipboard_mesh_tx, clipboard_mesh_rx) = mpsc::channel(128);
     spawn_mesh_events(
@@ -101,6 +105,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         peers,
         sync_notify,
         clipboard_mesh_tx,
+        casts.clone(),
     );
     clipboard::spawn(mesh.clone(), clipboard_mesh_rx, clipboard_status.clone());
 
@@ -114,6 +119,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::signal::ctrl_c().await?;
     tracing::info!("shutting down");
+    casts.shutdown().await;
     mesh.shutdown();
     Ok(())
 }
@@ -156,6 +162,7 @@ fn spawn_mesh_events(
     peers: Arc<RwLock<HashMap<String, bridgeway_net::PeerInfo>>>,
     sync_notify: Arc<Notify>,
     clipboard_tx: mpsc::Sender<clipboard::ClipboardMeshEvent>,
+    casts: CastManager,
 ) {
     tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
@@ -248,6 +255,12 @@ fn spawn_mesh_events(
                         tracing::warn!("dropping clipboard file event: {err}");
                     }
                 }
+                MeshEvent::IncomingCastOffer(offer) => casts.handle_incoming_offer(offer).await,
+                MeshEvent::CastAnswer(answer) => casts.handle_cast_answer(answer).await,
+                MeshEvent::CastStopped(stopped) => casts.handle_peer_stop(stopped).await,
+                MeshEvent::MediaChunk(chunk) => casts.handle_media_chunk(chunk).await,
+                MeshEvent::MediaStreamEnded(ended) => casts.handle_media_ended(ended).await,
+                MeshEvent::CastInputEvent(event) => casts.handle_input_event(event).await,
             }
         }
     });

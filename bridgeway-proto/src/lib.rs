@@ -89,6 +89,8 @@ pub enum Frame {
     },
     /// Request the files from a previously announced clipboard file list.
     ClipboardFilesRequest { offer_id: String },
+    /// Stop an active or pending cast session.
+    CastStop { session_id: String },
 }
 
 /// Kind of a cast session.
@@ -163,6 +165,7 @@ pub enum DataStreamHeader {
     File(FileStreamHeader),
     Clipboard(ClipboardPayloadHeader),
     ClipboardFile(ClipboardFileHeader),
+    Media(MediaStreamHeader),
 }
 
 /// Header preceding a media data stream (Phase 4).
@@ -310,6 +313,42 @@ mod tests {
         write_frame(&mut a, &frame).await.unwrap();
         let decoded: Frame = read_frame(&mut b).await.unwrap();
         assert_eq!(decoded, frame);
+    }
+
+    #[tokio::test]
+    async fn cast_control_and_media_headers_round_trip() {
+        let frames = [
+            Frame::CastOffer {
+                session_id: "cast-1".into(),
+                kind: CastKind::Window,
+                title: "Editor".into(),
+                width: 1920,
+                height: 1080,
+                codec: "video/x-h264".into(),
+            },
+            Frame::CastAck {
+                session_id: "cast-1".into(),
+                accepted: true,
+            },
+            Frame::CastStop {
+                session_id: "cast-1".into(),
+            },
+        ];
+        for frame in frames {
+            let (mut writer, mut reader) = duplex(4096);
+            write_frame(&mut writer, &frame).await.unwrap();
+            let decoded: Frame = read_frame(&mut reader).await.unwrap();
+            assert_eq!(decoded, frame);
+        }
+
+        let (mut writer, mut reader) = duplex(4096);
+        let header = DataStreamHeader::Media(MediaStreamHeader {
+            session_id: "cast-1".into(),
+            codec: "video/x-h264".into(),
+        });
+        write_frame(&mut writer, &header).await.unwrap();
+        let decoded: DataStreamHeader = read_frame(&mut reader).await.unwrap();
+        assert_eq!(decoded, header);
     }
 
     #[tokio::test]

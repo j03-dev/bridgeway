@@ -19,8 +19,9 @@ use bridgeway_identity::{
     unix_minute,
 };
 use bridgeway_proto::{
-    ClipboardFileHeader, ClipboardFileInfo, DataStreamHeader, Frame, MAX_CLIPBOARD_BYTES,
-    MAX_CLIPBOARD_FILES, capabilities, read_frame, write_frame,
+    CastKind, ClipboardFileHeader, ClipboardFileInfo, DataStreamHeader, Frame, InputEventType,
+    MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILES, MediaStreamHeader, capabilities, read_chunk,
+    read_frame, write_chunk, write_frame,
 };
 use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -28,7 +29,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 pub const SERVICE_TYPE: &str = "_bridgeway._udp.local.";
 const ALPN: &[u8] = b"bridgeway/1";
@@ -52,6 +53,12 @@ pub enum MeshEvent {
     ClipboardFilesOffer(IncomingClipboardFilesOffer),
     ClipboardPayload(IncomingClipboardPayload),
     IncomingClipboardFile(IncomingClipboardFile),
+    IncomingCastOffer(IncomingCastOffer),
+    CastAnswer(IncomingCastAnswer),
+    CastStopped(IncomingCastStop),
+    CastInputEvent(IncomingCastInputEvent),
+    MediaChunk(IncomingMediaChunk),
+    MediaStreamEnded(IncomingMediaStreamEnded),
 }
 
 /// A file received from a trusted peer and saved locally.
@@ -108,6 +115,54 @@ pub struct IncomingClipboardFile {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingCastOffer {
+    pub from_device: String,
+    pub session_id: String,
+    pub kind: CastKind,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingCastAnswer {
+    pub from_device: String,
+    pub session_id: String,
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingCastStop {
+    pub from_device: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IncomingCastInputEvent {
+    pub from_device: String,
+    pub session_id: String,
+    pub event_type: InputEventType,
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub button_or_key: u32,
+    pub state: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingMediaChunk {
+    pub from_device: String,
+    pub session_id: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingMediaStreamEnded {
+    pub from_device: String,
+    pub session_id: String,
+}
+
 #[derive(Clone)]
 pub struct MeshConfig {
     /// Account fingerprint derived from the GOA account.
@@ -138,6 +193,8 @@ pub enum NetError {
     Transfer(String),
     #[error("clipboard error: {0}")]
     Clipboard(String),
+    #[error("cast error: {0}")]
+    Cast(String),
 }
 
 #[derive(Clone)]
@@ -192,6 +249,70 @@ struct MeshState {
     local_clipboards: ClipboardCache,
     local_clipboard_frame: Option<Frame>,
     local_clipboard_files: Option<LocalClipboardFiles>,
+    cast_sessions: HashMap<(String, String), CastSession>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CastSessionStatus {
+    OutgoingPending,
+    OutgoingActive,
+    IncomingPending,
+    IncomingActive,
+}
+
+struct CastSession {
+    status: CastSessionStatus,
+    codec: String,
+    media_stream_started: bool,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl CastSession {
+    fn new(status: CastSessionStatus, codec: String) -> Self {
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        Self {
+            status,
+            codec,
+            media_stream_started: false,
+            cancel_tx,
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancel_tx.send_replace(true);
+    }
+}
+
+/// A session-bound sender for encoded media chunks.
+pub struct MediaStreamSender {
+    send: quinn::SendStream,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+impl MediaStreamSender {
+    pub async fn write_chunk(&mut self, data: &[u8]) -> Result<(), NetError> {
+        if *self.cancel_rx.borrow() {
+            return Err(NetError::Cast("cast session was stopped".to_string()));
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancel_rx.changed() => {
+                Err(NetError::Cast("cast session was stopped".to_string()))
+            }
+            result = write_chunk(&mut self.send, data) => {
+                result.map_err(|err| NetError::Cast(err.to_string()))
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Result<(), NetError> {
+        if *self.cancel_rx.borrow() {
+            return Err(NetError::Cast("cast session was stopped".to_string()));
+        }
+        self.send
+            .finish()
+            .map_err(|err| NetError::Cast(err.to_string()))
+    }
 }
 
 /// Running mesh: owns the QUIC endpoint and the mDNS daemon.
@@ -253,6 +374,234 @@ impl Mesh {
         let mut peers: Vec<_> = state.peers.values().cloned().collect();
         peers.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         peers
+    }
+
+    /// Offer a cast session to a connected trusted peer.
+    pub async fn offer_cast(
+        &self,
+        device_id: &str,
+        session_id: String,
+        kind: CastKind,
+        title: String,
+        width: u32,
+        height: u32,
+        codec: String,
+    ) -> Result<(), NetError> {
+        if kind != CastKind::Window {
+            return Err(NetError::Cast(
+                "only window casts are supported".to_string(),
+            ));
+        }
+        if !valid_cast_offer(&session_id, &title, width, height, &codec) {
+            return Err(NetError::Cast("invalid cast offer metadata".to_string()));
+        }
+        let key = (device_id.to_string(), session_id.clone());
+        let tx = {
+            let mut state = self.state.write().await;
+            let tx = state
+                .connections
+                .get(device_id)
+                .map(|connection| connection.control_tx.clone())
+                .ok_or_else(|| NetError::Cast(format!("device {device_id} is not online")))?;
+            if state.cast_sessions.contains_key(&key) {
+                return Err(NetError::Cast(format!(
+                    "cast session {session_id} already exists for {device_id}"
+                )));
+            }
+            state.cast_sessions.insert(
+                key.clone(),
+                CastSession::new(CastSessionStatus::OutgoingPending, codec.clone()),
+            );
+            tx
+        };
+        let frame = Frame::CastOffer {
+            session_id: session_id.clone(),
+            kind,
+            title,
+            width,
+            height,
+            codec,
+        };
+        if tx.send(frame).await.is_err() {
+            remove_cast_session(&self.state, &key).await;
+            return Err(NetError::Cast(format!(
+                "control stream to {device_id} is closed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Accept or reject an incoming cast offer.
+    pub async fn answer_cast(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        accepted: bool,
+    ) -> Result<(), NetError> {
+        let key = (device_id.to_string(), session_id.to_string());
+        let (tx, rejected_session) = {
+            let mut state = self.state.write().await;
+            let tx = state
+                .connections
+                .get(device_id)
+                .map(|connection| connection.control_tx.clone())
+                .ok_or_else(|| NetError::Cast(format!("device {device_id} is not online")))?;
+            let session = state
+                .cast_sessions
+                .get_mut(&key)
+                .filter(|session| session.status == CastSessionStatus::IncomingPending)
+                .ok_or_else(|| NetError::Cast(format!("unknown incoming cast {session_id}")))?;
+            if accepted {
+                session.status = CastSessionStatus::IncomingActive;
+                (tx, None)
+            } else {
+                (tx, state.cast_sessions.remove(&key))
+            }
+        };
+        if let Some(session) = rejected_session {
+            session.cancel();
+        }
+        if tx
+            .send(Frame::CastAck {
+                session_id: session_id.to_string(),
+                accepted,
+            })
+            .await
+            .is_err()
+        {
+            remove_cast_session(&self.state, &key).await;
+            return Err(NetError::Cast(format!(
+                "control stream to {device_id} is closed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stop a pending or active cast session on the peer.
+    pub async fn stop_cast(&self, device_id: &str, session_id: &str) -> Result<(), NetError> {
+        let key = (device_id.to_string(), session_id.to_string());
+        let (tx, session) = {
+            let mut state = self.state.write().await;
+            let tx = state
+                .connections
+                .get(device_id)
+                .map(|connection| connection.control_tx.clone())
+                .ok_or_else(|| NetError::Cast(format!("device {device_id} is not online")))?;
+            let session = state
+                .cast_sessions
+                .remove(&key)
+                .ok_or_else(|| NetError::Cast(format!("unknown cast session {session_id}")))?;
+            (tx, session)
+        };
+        session.cancel();
+        tx.send(Frame::CastStop {
+            session_id: session_id.to_string(),
+        })
+        .await
+        .map_err(|_| NetError::Cast(format!("control stream to {device_id} is closed")))
+    }
+
+    /// Send normalized input only while the matching cast is active.
+    pub async fn send_cast_input(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        event_type: InputEventType,
+        x_norm: f32,
+        y_norm: f32,
+        button_or_key: u32,
+        state_value: u8,
+    ) -> Result<(), NetError> {
+        if !valid_input_event(event_type, x_norm, y_norm, button_or_key, state_value) {
+            return Err(NetError::Cast(
+                "invalid normalized input coordinates".to_string(),
+            ));
+        }
+        let state = self.state.read().await;
+        let key = (device_id.to_string(), session_id.to_string());
+        if !state
+            .cast_sessions
+            .get(&key)
+            .is_some_and(|session| session.status == CastSessionStatus::IncomingActive)
+        {
+            return Err(NetError::Cast(format!(
+                "cast session {session_id} is not active"
+            )));
+        }
+        let tx = state
+            .connections
+            .get(device_id)
+            .map(|connection| connection.control_tx.clone())
+            .ok_or_else(|| NetError::Cast(format!("device {device_id} is not online")))?;
+        drop(state);
+        tx.send(Frame::InputEvent {
+            session_id: session_id.to_string(),
+            event_type,
+            x_norm,
+            y_norm,
+            button_or_key,
+            state: state_value,
+        })
+        .await
+        .map_err(|_| NetError::Cast(format!("control stream to {device_id} is closed")))
+    }
+
+    /// Open the single media stream for an accepted outgoing cast.
+    pub async fn open_media_stream(
+        &self,
+        device_id: &str,
+        session_id: &str,
+    ) -> Result<MediaStreamSender, NetError> {
+        let key = (device_id.to_string(), session_id.to_string());
+        let (conn, codec, mut cancel_rx) = {
+            let mut state = self.state.write().await;
+            let conn = state
+                .connections
+                .get(device_id)
+                .map(|connection| connection.conn.clone())
+                .ok_or_else(|| NetError::Cast(format!("device {device_id} is not online")))?;
+            let session = state
+                .cast_sessions
+                .get_mut(&key)
+                .filter(|session| session.status == CastSessionStatus::OutgoingActive)
+                .ok_or_else(|| {
+                    NetError::Cast(format!("cast session {session_id} is not active"))
+                })?;
+            if session.media_stream_started {
+                return Err(NetError::Cast(format!(
+                    "media stream already opened for cast {session_id}"
+                )));
+            }
+            session.media_stream_started = true;
+            (conn, session.codec.clone(), session.cancel_tx.subscribe())
+        };
+        let mut send = match conn.open_uni().await {
+            Ok(send) => send,
+            Err(err) => {
+                reset_media_stream_started(&self.state, &key).await;
+                return Err(NetError::Cast(format!("open media stream: {err}")));
+            }
+        };
+        if *cancel_rx.borrow() {
+            reset_media_stream_started(&self.state, &key).await;
+            return Err(NetError::Cast("cast session was stopped".to_string()));
+        }
+        let header = DataStreamHeader::Media(MediaStreamHeader {
+            session_id: session_id.to_string(),
+            codec,
+        });
+        let write_result = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => Err(NetError::Cast("cast session was stopped".to_string())),
+            result = write_frame(&mut send, &header) => {
+                result.map_err(|err| NetError::Cast(err.to_string()))
+            }
+        };
+        if let Err(err) = write_result {
+            reset_media_stream_started(&self.state, &key).await;
+            return Err(err);
+        }
+        Ok(MediaStreamSender { send, cancel_rx })
     }
 
     /// Start sending `path` to a connected trusted peer. Returns the transfer
@@ -501,6 +850,53 @@ impl Mesh {
     pub fn shutdown(&self) {
         let _ = self.mdns.shutdown();
         self.endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
+    }
+}
+
+fn valid_cast_offer(session_id: &str, title: &str, width: u32, height: u32, codec: &str) -> bool {
+    !session_id.trim().is_empty()
+        && session_id.len() <= 128
+        && title.len() <= 1024
+        && width > 0
+        && width <= 16_384
+        && height > 0
+        && height <= 16_384
+        && !codec.trim().is_empty()
+        && codec.len() <= 128
+}
+
+fn valid_input_event(
+    event_type: InputEventType,
+    x_norm: f32,
+    y_norm: f32,
+    button_or_key: u32,
+    state: u8,
+) -> bool {
+    let normalized = x_norm.is_finite()
+        && y_norm.is_finite()
+        && (0.0..=1.0).contains(&x_norm)
+        && (0.0..=1.0).contains(&y_norm);
+    normalized
+        && match event_type {
+            InputEventType::Motion => button_or_key == 0 && state == 0,
+            InputEventType::Button => (1..=0x2ff).contains(&button_or_key) && state <= 1,
+            InputEventType::Scroll => {
+                let steps = button_or_key as i32;
+                (-20..=20).contains(&steps) && steps != 0 && state <= 1
+            }
+            InputEventType::Key => (1..=0x10ffff).contains(&button_or_key) && state <= 1,
+        }
+}
+
+async fn remove_cast_session(state: &Arc<RwLock<MeshState>>, key: &(String, String)) {
+    if let Some(session) = state.write().await.cast_sessions.remove(key) {
+        session.cancel();
+    }
+}
+
+async fn reset_media_stream_started(state: &Arc<RwLock<MeshState>>, key: &(String, String)) {
+    if let Some(session) = state.write().await.cast_sessions.get_mut(key) {
+        session.media_stream_started = false;
     }
 }
 
@@ -864,7 +1260,13 @@ async fn handle_connection(
     .await;
 
     let download_dir = transfer::resolve_download_dir(config.download_dir.as_deref());
-    spawn_uni_accept_loop(conn.clone(), device_id.clone(), download_dir, tx.clone());
+    spawn_uni_accept_loop(
+        conn.clone(),
+        device_id.clone(),
+        download_dir,
+        state.clone(),
+        tx.clone(),
+    );
 
     let status = Frame::PeerStatus {
         device_id: config.identity.device_id.clone(),
@@ -1014,6 +1416,145 @@ async fn handle_connection(
                     ),
                 }
             }
+            Ok(Frame::CastOffer {
+                session_id,
+                kind,
+                title,
+                width,
+                height,
+                codec,
+            }) => {
+                if !valid_cast_offer(&session_id, &title, width, height, &codec) {
+                    tracing::warn!("ignoring invalid cast offer from {device_id}");
+                    let _ = control_tx.try_send(Frame::CastAck {
+                        session_id,
+                        accepted: false,
+                    });
+                    continue;
+                }
+                if kind != CastKind::Window {
+                    let _ = control_tx.try_send(Frame::CastAck {
+                        session_id,
+                        accepted: false,
+                    });
+                    continue;
+                }
+                let key = (device_id.clone(), session_id.clone());
+                let accepted_for_review = {
+                    let mut state = state.write().await;
+                    if state.cast_sessions.contains_key(&key) {
+                        false
+                    } else {
+                        state.cast_sessions.insert(
+                            key,
+                            CastSession::new(CastSessionStatus::IncomingPending, codec.clone()),
+                        );
+                        true
+                    }
+                };
+                if accepted_for_review {
+                    let _ = tx
+                        .send(MeshEvent::IncomingCastOffer(IncomingCastOffer {
+                            from_device: device_id.clone(),
+                            session_id,
+                            kind,
+                            title,
+                            width,
+                            height,
+                            codec,
+                        }))
+                        .await;
+                } else {
+                    let _ = control_tx.try_send(Frame::CastAck {
+                        session_id,
+                        accepted: false,
+                    });
+                }
+            }
+            Ok(Frame::CastAck {
+                session_id,
+                accepted,
+            }) => {
+                let key = (device_id.clone(), session_id.clone());
+                let answer = {
+                    let mut state = state.write().await;
+                    let is_pending = state.cast_sessions.get(&key).is_some_and(|session| {
+                        session.status == CastSessionStatus::OutgoingPending
+                    });
+                    if !is_pending {
+                        None
+                    } else if accepted {
+                        if let Some(session) = state.cast_sessions.get_mut(&key) {
+                            session.status = CastSessionStatus::OutgoingActive;
+                        }
+                        Some(IncomingCastAnswer {
+                            from_device: device_id.clone(),
+                            session_id,
+                            accepted,
+                        })
+                    } else {
+                        if let Some(session) = state.cast_sessions.remove(&key) {
+                            session.cancel();
+                        }
+                        Some(IncomingCastAnswer {
+                            from_device: device_id.clone(),
+                            session_id,
+                            accepted,
+                        })
+                    }
+                };
+                if let Some(answer) = answer {
+                    let _ = tx.send(MeshEvent::CastAnswer(answer)).await;
+                }
+            }
+            Ok(Frame::CastStop { session_id }) => {
+                let key = (device_id.clone(), session_id.clone());
+                let session = state.write().await.cast_sessions.remove(&key);
+                if let Some(session) = session {
+                    session.cancel();
+                    let _ = tx
+                        .send(MeshEvent::CastStopped(IncomingCastStop {
+                            from_device: device_id.clone(),
+                            session_id,
+                        }))
+                        .await;
+                }
+            }
+            Ok(Frame::InputEvent {
+                session_id,
+                event_type,
+                x_norm,
+                y_norm,
+                button_or_key,
+                state: input_state,
+            }) => {
+                if !valid_input_event(event_type, x_norm, y_norm, button_or_key, input_state) {
+                    tracing::warn!("ignoring invalid cast input event from {device_id}");
+                    continue;
+                }
+                let key = (device_id.clone(), session_id.clone());
+                let active = state
+                    .read()
+                    .await
+                    .cast_sessions
+                    .get(&key)
+                    .is_some_and(|session| session.status == CastSessionStatus::OutgoingActive);
+                if active {
+                    let _ = tx
+                        .send(MeshEvent::CastInputEvent(IncomingCastInputEvent {
+                            from_device: device_id.clone(),
+                            session_id,
+                            event_type,
+                            x_norm,
+                            y_norm,
+                            button_or_key,
+                            state: input_state,
+                        }))
+                        .await;
+                } else {
+                    tracing::warn!("ignoring input event for inactive cast from {device_id}");
+                }
+            }
             Ok(_) => {}
             Err(err) => {
                 tracing::debug!("peer {device_id} stream ended: {err}");
@@ -1023,24 +1564,50 @@ async fn handle_connection(
     }
 
     writer_handle.abort();
-    let changed = {
+    let (changed, stopped_casts) = {
         let mut state = state.write().await;
-        state.connected.remove(&device_id);
         let same_connection = state
             .connections
             .get(&device_id)
             .map(|connection| connection.conn.stable_id())
             == Some(conn.stable_id());
+        let mut stopped_casts = Vec::new();
         if same_connection {
             state.connections.remove(&device_id);
+            state.connected.remove(&device_id);
+            let cast_keys: Vec<_> = state
+                .cast_sessions
+                .keys()
+                .filter(|(peer_id, _)| peer_id == &device_id)
+                .cloned()
+                .collect();
+            for key in cast_keys {
+                if let Some(session) = state.cast_sessions.remove(&key) {
+                    session.cancel();
+                    stopped_casts.push(key.1);
+                }
+            }
         }
-        if let Some(peer) = state.peers.get_mut(&device_id) {
-            peer.online = false;
-            true
+        let changed = if let Some(peer) = state.peers.get_mut(&device_id) {
+            if same_connection {
+                peer.online = false;
+                true
+            } else {
+                false
+            }
         } else {
             false
-        }
+        };
+        (changed, stopped_casts)
     };
+    for session_id in stopped_casts {
+        let _ = tx
+            .send(MeshEvent::CastStopped(IncomingCastStop {
+                from_device: device_id.clone(),
+                session_id,
+            }))
+            .await;
+    }
     if changed {
         emit_peer(&state, &tx, &device_id).await;
     }
@@ -1052,6 +1619,7 @@ fn spawn_uni_accept_loop(
     conn: quinn::Connection,
     from_device: String,
     download_dir: PathBuf,
+    state: Arc<RwLock<MeshState>>,
     tx: mpsc::Sender<MeshEvent>,
 ) {
     tokio::spawn(async move {
@@ -1065,6 +1633,7 @@ fn spawn_uni_accept_loop(
             };
             let from_device = from_device.clone();
             let download_dir = download_dir.clone();
+            let state = state.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 let header = match clipboard::read_data_stream_header(&mut recv).await {
@@ -1161,10 +1730,92 @@ fn spawn_uni_accept_loop(
                             }
                         }
                     }
+                    DataStreamHeader::Media(header) => {
+                        receive_media_stream(recv, from_device, header, state, tx).await;
+                    }
                 }
             });
         }
     });
+}
+
+async fn receive_media_stream(
+    mut recv: quinn::RecvStream,
+    from_device: String,
+    header: MediaStreamHeader,
+    state: Arc<RwLock<MeshState>>,
+    tx: mpsc::Sender<MeshEvent>,
+) {
+    let key = (from_device.clone(), header.session_id.clone());
+    let mut cancel_rx = {
+        let mut state = state.write().await;
+        match state.cast_sessions.get_mut(&key) {
+            Some(session)
+                if session.status == CastSessionStatus::IncomingActive
+                    && session.codec == header.codec
+                    && !session.media_stream_started =>
+            {
+                session.media_stream_started = true;
+                Some(session.cancel_tx.subscribe())
+            }
+            _ => None,
+        }
+    };
+    let Some(mut cancel_rx) = cancel_rx.take() else {
+        tracing::warn!(
+            "ignoring media stream for inactive, mismatched, or duplicate cast {} from {from_device}",
+            header.session_id
+        );
+        return;
+    };
+
+    let mut reached_end = false;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => break,
+            result = read_chunk(&mut recv) => result,
+        };
+        match chunk {
+            Ok(Some(data)) => {
+                let event = MeshEvent::MediaChunk(IncomingMediaChunk {
+                    from_device: from_device.clone(),
+                    session_id: header.session_id.clone(),
+                    data,
+                });
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => break,
+                    result = tx.send(event) => {
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                reached_end = true;
+                break;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "media stream for cast {} from {from_device} failed: {err}",
+                    header.session_id
+                );
+                break;
+            }
+        }
+    }
+
+    if reached_end && !*cancel_rx.borrow() {
+        let _ = tx
+            .send(MeshEvent::MediaStreamEnded(IncomingMediaStreamEnded {
+                from_device,
+                session_id: header.session_id,
+            }))
+            .await;
+    }
+    reset_media_stream_started(&state, &key).await;
 }
 
 async fn send_clipboard_files(
@@ -1395,5 +2046,46 @@ impl ClientCertVerifier for AcceptAnyClientCert {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         signature_algorithms().supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod cast_tests {
+    use super::{valid_cast_offer, valid_input_event};
+    use bridgeway_proto::InputEventType;
+
+    #[test]
+    fn validates_cast_metadata_and_normalized_input() {
+        assert!(valid_cast_offer(
+            "cast-1",
+            "Editor",
+            1920,
+            1080,
+            "video/x-h264"
+        ));
+        assert!(!valid_cast_offer("", "Editor", 1920, 1080, "video/x-h264"));
+        assert!(!valid_cast_offer(
+            "cast-1",
+            "Editor",
+            0,
+            1080,
+            "video/x-h264"
+        ));
+        assert!(valid_input_event(InputEventType::Motion, 0.0, 1.0, 0, 0));
+        assert!(!valid_input_event(InputEventType::Motion, -0.1, 0.5, 0, 0));
+        assert!(!valid_input_event(
+            InputEventType::Button,
+            0.5,
+            0.5,
+            0x110,
+            2
+        ));
+        assert!(!valid_input_event(
+            InputEventType::Key,
+            0.5,
+            f32::NAN,
+            0x61,
+            1
+        ));
     }
 }

@@ -7,6 +7,8 @@ members = [
     "bridgeway-sync",
     "bridgeway-clipboard",
     "bridgeway-daemon",
+    "bridgeway-media",
+    "bridgeway-viewer",
 ]
 resolver = "3"
 
@@ -24,6 +26,8 @@ bridgeway-identity = { path = "bridgeway-identity" }
 bridgeway-net = { path = "bridgeway-net" }
 bridgeway-sync = { path = "bridgeway-sync" }
 bridgeway-clipboard = { path = "bridgeway-clipboard" }
+bridgeway-media = { path = "bridgeway-media" }
+bridgeway-viewer = { path = "bridgeway-viewer" }
 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "time", "fs", "signal", "process"] }
 serde = { version = "1", features = ["derive"] }
@@ -48,3 +52,4 @@ zstd = "0.14"
 mime_guess = "2"
 url = "2"
 tempfile = "3"
+libc = "0.2"

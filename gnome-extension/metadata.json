@@ -1,0 +1,7 @@
+{
+  "uuid": "bridgeway@bridgeway.local",
+  "name": "Bridgeway Window Cast",
+  "description": "Share a window with a trusted Bridgeway PC",
+  "version": 1,
+  "shell-version": ["45", "46", "47", "48"]
+}
