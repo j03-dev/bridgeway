@@ -31,6 +31,9 @@ pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 /// Upper bound for a clipboard payload accepted from or sent to a peer.
 pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Upper bound for the number of files in one clipboard file offer.
+pub const MAX_CLIPBOARD_FILES: usize = 32;
+
 /// Messages exchanged on the bidirectional control stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Frame {
@@ -78,6 +81,14 @@ pub enum Frame {
         button_or_key: u32,
         state: u8,
     },
+    /// Clipboard file list announcement; file contents remain on the source
+    /// until the receiver requests them for a paste.
+    ClipboardFilesOffer {
+        offer_id: String,
+        files: Vec<ClipboardFileInfo>,
+    },
+    /// Request the files from a previously announced clipboard file list.
+    ClipboardFilesRequest { offer_id: String },
 }
 
 /// Kind of a cast session.
@@ -125,11 +136,33 @@ pub struct ClipboardPayloadHeader {
     pub total_bytes: u64,
 }
 
+/// Header preceding a clipboard file transfer data stream (Phase 2 file
+/// clipboard): one stream per file copied from a file manager.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileHeader {
+    pub offer_id: String,
+    pub file_index: u32,
+    pub file_count: u32,
+    pub filename: String,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    pub compression: Compression,
+}
+
+/// Metadata advertised for a copied file before its bytes are requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileInfo {
+    pub filename: String,
+    pub mime_type: String,
+    pub total_bytes: u64,
+}
+
 /// Tagged header identifying the kind of unidirectional data stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataStreamHeader {
     File(FileStreamHeader),
     Clipboard(ClipboardPayloadHeader),
+    ClipboardFile(ClipboardFileHeader),
 }
 
 /// Header preceding a media data stream (Phase 4).
@@ -257,6 +290,22 @@ mod tests {
             beacon_token: "abcd".into(),
             capabilities: capabilities::CLIPBOARD | capabilities::FILE_TRANSFER,
             cert_fingerprint: "00ff".into(),
+        };
+        write_frame(&mut a, &frame).await.unwrap();
+        let decoded: Frame = read_frame(&mut b).await.unwrap();
+        assert_eq!(decoded, frame);
+    }
+
+    #[tokio::test]
+    async fn clipboard_file_offer_round_trip() {
+        let (mut a, mut b) = duplex(4096);
+        let frame = Frame::ClipboardFilesOffer {
+            offer_id: "offer-1".into(),
+            files: vec![ClipboardFileInfo {
+                filename: "report.txt".into(),
+                mime_type: "text/plain".into(),
+                total_bytes: 12,
+            }],
         };
         write_frame(&mut a, &frame).await.unwrap();
         let decoded: Frame = read_frame(&mut b).await.unwrap();

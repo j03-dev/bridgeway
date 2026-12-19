@@ -227,11 +227,25 @@ fn spawn_mesh_events(
                         tracing::warn!("dropping clipboard offer event: {err}");
                     }
                 }
+                MeshEvent::ClipboardFilesOffer(offer) => {
+                    if let Err(err) =
+                        clipboard_tx.try_send(clipboard::ClipboardMeshEvent::FilesOffer(offer))
+                    {
+                        tracing::warn!("dropping clipboard file offer event: {err}");
+                    }
+                }
                 MeshEvent::ClipboardPayload(payload) => {
                     if let Err(err) =
                         clipboard_tx.try_send(clipboard::ClipboardMeshEvent::Payload(payload))
                     {
                         tracing::warn!("dropping clipboard payload event: {err}");
+                    }
+                }
+                MeshEvent::IncomingClipboardFile(file) => {
+                    if let Err(err) =
+                        clipboard_tx.try_send(clipboard::ClipboardMeshEvent::File(file))
+                    {
+                        tracing::warn!("dropping clipboard file event: {err}");
                     }
                 }
             }

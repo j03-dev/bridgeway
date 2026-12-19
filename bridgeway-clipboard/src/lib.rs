@@ -45,9 +45,15 @@ pub const MIME_TEXT: &str = "text/plain;charset=utf-8";
 pub const MIME_HTML: &str = "text/html";
 pub const MIME_PNG: &str = "image/png";
 pub const MIME_JPEG: &str = "image/jpeg";
+/// File-manager file list (RFC 2483); `x-special/gnome-copied-files` maps to
+/// the same canonical type.
+pub const MIME_URI_LIST: &str = "text/uri-list";
 
-/// Preference order used to pick the primary MIME type of a snapshot.
-pub const SUPPORTED_MIME_TYPES: [&str; 4] = [MIME_TEXT, MIME_HTML, MIME_PNG, MIME_JPEG];
+/// Preference order used to pick the primary MIME type of a snapshot. Image
+/// payloads win over HTML/text fallbacks so copying an image from a browser
+/// transfers the image itself rather than its HTML/path representation.
+pub const SUPPORTED_MIME_TYPES: [&str; 5] =
+    [MIME_PNG, MIME_JPEG, MIME_TEXT, MIME_HTML, MIME_URI_LIST];
 
 /// Errors from a local clipboard backend.
 #[derive(Debug, thiserror::Error)]
@@ -113,6 +119,34 @@ impl ClipboardSnapshot {
         self.payloads.iter().map(|(mime, _)| mime.clone()).collect()
     }
 
+    /// Payload for `mime_type`, matched canonically.
+    pub fn get(&self, mime_type: &str) -> Option<&[u8]> {
+        let canonical = canonical_mime(mime_type)?;
+        self.payloads
+            .iter()
+            .find(|(mime, _)| mime == canonical)
+            .map(|(_, data)| data.as_slice())
+    }
+
+    /// Existing local files referenced by a `text/uri-list` payload, in
+    /// clipboard order. Empty if the selection is not a file list.
+    pub fn file_paths(&self) -> Vec<PathBuf> {
+        let Some(data) = self.get(MIME_URI_LIST) else {
+            return Vec::new();
+        };
+        parse_file_uri_list(data)
+            .into_iter()
+            .filter(|path| path.is_file())
+            .collect()
+    }
+
+    /// Remove a canonical MIME type from the snapshot.
+    pub fn remove_mime(&mut self, mime_type: &str) {
+        if let Some(canonical) = canonical_mime(mime_type) {
+            self.payloads.retain(|(mime, _)| mime != canonical);
+        }
+    }
+
     /// The primary payload (first in preference order).
     pub fn primary(&self) -> Option<(&str, &[u8])> {
         self.payloads
@@ -158,11 +192,59 @@ pub fn canonical_mime(mime: &str) -> Option<&'static str> {
         "text/html" => Some(MIME_HTML),
         "image/png" => Some(MIME_PNG),
         "image/jpeg" => Some(MIME_JPEG),
+        "text/uri-list" | "x-special/gnome-copied-files" => Some(MIME_URI_LIST),
         _ => match essence {
             "UTF8_STRING" | "STRING" | "TEXT" | "text" => Some(MIME_TEXT),
             _ => None,
         },
     }
+}
+
+/// Parse a `text/uri-list` (or `x-special/gnome-copied-files`) payload into
+/// local file paths. Non-file URIs, comments and the GNOME `copy`/`cut` header
+/// are ignored; percent-encoding (e.g. `%20`) is decoded.
+pub fn parse_file_uri_list(data: &[u8]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for raw in String::from_utf8_lossy(data).lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || matches!(
+                line.to_ascii_lowercase().as_str(),
+                "copy" | "cut" | "binary"
+            )
+        {
+            continue;
+        }
+        let Ok(url) = url::Url::parse(line) else {
+            continue;
+        };
+        if url.scheme() != "file" {
+            continue;
+        }
+        if let Ok(path) = url.to_file_path() {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Encode local file paths as a `text/uri-list` payload (CRLF-terminated).
+pub fn format_file_uri_list(paths: &[PathBuf]) -> Result<Vec<u8>, ClipboardError> {
+    if paths.is_empty() {
+        return Err(ClipboardError::Unsupported(
+            "file clipboard list is empty".to_string(),
+        ));
+    }
+    let mut lines = Vec::with_capacity(paths.len());
+    for path in paths {
+        let absolute = std::path::absolute(path)?;
+        let url = url::Url::from_file_path(&absolute).map_err(|_| {
+            ClipboardError::Unsupported(format!("cannot build file URI for {}", path.display()))
+        })?;
+        lines.push(url.to_string());
+    }
+    Ok(format!("{}\r\n", lines.join("\r\n")).into_bytes())
 }
 
 /// Pick the preferred supported MIME type from a list of advertised types.
@@ -331,8 +413,7 @@ impl Clipboard {
         matches!(self.inner.as_ref(), Backend::Portal(_))
     }
 
-    /// Overwrite the local clipboard with `data` for `mime_type` (eager
-    /// backends only).
+    /// Overwrite the local clipboard with `data` for `mime_type`.
     pub async fn write_local(&self, mime_type: &str, data: &[u8]) -> Result<(), ClipboardError> {
         if data.len() > MAX_CLIPBOARD_BYTES {
             return Err(ClipboardError::Unsupported(format!(
@@ -343,11 +424,17 @@ impl Clipboard {
         match self.inner.as_ref() {
             Backend::X11(backend) => backend.write_local(mime_type, data).await,
             Backend::Wl(backend) => backend.write_local(mime_type, data).await,
-            Backend::Portal(_) => Err(ClipboardError::Unsupported(
-                "portal clipboard writes are served via claim_remote_offer + complete_transfer"
-                    .to_string(),
-            )),
+            Backend::Portal(backend) => backend.write_local(mime_type, data).await,
             Backend::File(backend) => backend.write_local(mime_type, data).await,
+        }
+    }
+
+    /// Portal backend: payload written by [`write_local`] that should be
+    /// served when a local app pastes (`SelectionTransfer`).
+    pub async fn local_payload(&self, mime_type: &str) -> Option<Vec<u8>> {
+        match self.inner.as_ref() {
+            Backend::Portal(backend) => backend.local_payload(mime_type).await,
+            _ => None,
         }
     }
 
@@ -400,6 +487,11 @@ mod tests {
         assert_eq!(canonical_mime("text/html"), Some(MIME_HTML));
         assert_eq!(canonical_mime("image/png"), Some(MIME_PNG));
         assert_eq!(canonical_mime("image/jpeg"), Some(MIME_JPEG));
+        assert_eq!(canonical_mime("text/uri-list"), Some(MIME_URI_LIST));
+        assert_eq!(
+            canonical_mime("x-special/gnome-copied-files"),
+            Some(MIME_URI_LIST)
+        );
         assert_eq!(canonical_mime("application/octet-stream"), None);
     }
 
@@ -413,13 +505,13 @@ mod tests {
         ]);
         assert_eq!(
             snapshot.mime_types(),
-            vec![MIME_TEXT.to_string(), MIME_PNG.to_string()]
+            vec![MIME_PNG.to_string(), MIME_TEXT.to_string()]
         );
-        assert_eq!(snapshot.primary(), Some((MIME_TEXT, &b"hello"[..])));
-        assert_eq!(snapshot.byte_size(), 5);
+        assert_eq!(snapshot.primary(), Some((MIME_PNG, &[1, 2, 3][..])));
+        assert_eq!(snapshot.byte_size(), 3);
         assert_eq!(
             snapshot.primary_sha256().unwrap(),
-            sha256_hex(b"hello").to_string()
+            sha256_hex(&[1, 2, 3]).to_string()
         );
     }
 
@@ -462,9 +554,32 @@ mod tests {
             "text/html".to_string(),
             "text/plain;charset=utf-8".to_string(),
         ];
-        assert_eq!(preferred_mime(&mimes).as_deref(), Some(MIME_TEXT));
+        assert_eq!(preferred_mime(&mimes).as_deref(), Some(MIME_PNG));
         let images = vec!["image/jpeg".to_string(), "image/png".to_string()];
         assert_eq!(preferred_mime(&images).as_deref(), Some(MIME_PNG));
         assert!(preferred_mime(&["application/pdf".to_string()]).is_none());
+    }
+
+    #[test]
+    fn parses_and_formats_file_uri_lists() {
+        let parsed = parse_file_uri_list(
+            b"copy\r\n# comment\r\nfile:///tmp/my%20image.png\r\nhttps://example.com/x\r\nfile:///tmp/a.txt\r\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/tmp/my image.png"),
+                PathBuf::from("/tmp/a.txt")
+            ]
+        );
+        let encoded = format_file_uri_list(&[PathBuf::from("/tmp/my image.png")]).unwrap();
+        assert_eq!(
+            String::from_utf8(encoded.clone()).unwrap(),
+            "file:///tmp/my%20image.png\r\n"
+        );
+        assert_eq!(
+            parse_file_uri_list(&encoded),
+            vec![PathBuf::from("/tmp/my image.png")]
+        );
     }
 }

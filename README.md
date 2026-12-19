@@ -120,12 +120,20 @@ Casting and desktop UI are not implemented yet. See [Roadmap](#roadmap).
   primary payload size/hash, applies it locally and suppresses the resulting
   clipboard echo. Non-portal backends are eager: they fetch the primary type
   when a remote offer arrives; the portal backend keeps the lazy paste-time
-  fetch.
+  fetch. Copied file lists use a separate metadata-only offer and transfer
+  their file streams on paste when the receiving backend exposes lazy
+  `SelectionTransfer` requests (the portal). `xclip`, `wl-clipboard`, and the
+  file-store fallback do not expose paste requests, so they fetch file bytes
+  eagerly when the offer arrives. To require paste-time file transfer, use
+  `BRIDGEWAY_CLIPBOARD_BACKEND=portal` on the receiving PC; the portal may ask
+  for RemoteDesktop/Clipboard permission on first use.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
   bidirectional control stream (`bridgeway-proto`); unidirectional data
   streams start with a tagged `DataStreamHeader` (`File(FileStreamHeader)` or
-  `Clipboard(ClipboardPayloadHeader)`) followed by raw 64 KiB chunks
-  (little-endian `u32` length prefix) or zstd-compressed chunks.
+  `Clipboard(ClipboardPayloadHeader)` or `ClipboardFile(ClipboardFileHeader)`)
+  followed by raw 64 KiB chunks (little-endian `u32` length prefix) or
+  zstd-compressed chunks. Clipboard file metadata is exchanged on the control
+  stream first; `ClipboardFilesRequest` starts the file streams.
 
 ## Requirements
 

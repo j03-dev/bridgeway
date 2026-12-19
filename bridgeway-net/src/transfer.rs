@@ -157,7 +157,21 @@ where
         compression,
     };
     write_frame(writer, &DataStreamHeader::File(header.clone())).await?;
+    write_file_chunks(writer, path, metadata.len(), compression).await?;
+    Ok(header)
+}
 
+/// Stream the contents of `path` as raw or zstd chunks after a header frame
+/// was already written. Verifies the file size matches `total_bytes`.
+pub(crate) async fn write_file_chunks<W>(
+    writer: &mut W,
+    path: &Path,
+    total_bytes: u64,
+    compression: Compression,
+) -> Result<(), NetError>
+where
+    W: AsyncWrite + Unpin,
+{
     let mut file = File::open(path).await?;
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut sent: u64 = 0;
@@ -167,6 +181,11 @@ where
             break;
         }
         sent += n as u64;
+        if sent > total_bytes {
+            return Err(NetError::Transfer(format!(
+                "file changed while sending: exceeded declared {total_bytes} bytes"
+            )));
+        }
         match compression {
             Compression::None => write_chunk(writer, &buf[..n]).await?,
             Compression::Zstd => {
@@ -177,13 +196,12 @@ where
         }
     }
     writer.flush().await?;
-    if sent != metadata.len() {
+    if sent != total_bytes {
         return Err(NetError::Transfer(format!(
-            "file changed while sending: expected {} bytes, sent {sent}",
-            metadata.len()
+            "file changed while sending: expected {total_bytes} bytes, sent {sent}"
         )));
     }
-    Ok(header)
+    Ok(())
 }
 
 /// Read a transfer stream and save it under `dest_dir`.
@@ -197,6 +215,9 @@ where
         }
         DataStreamHeader::Clipboard(_) => Err(NetError::Transfer(
             "expected a file stream header, got clipboard payload".to_string(),
+        )),
+        DataStreamHeader::ClipboardFile(_) => Err(NetError::Transfer(
+            "expected a file stream header, got clipboard file".to_string(),
         )),
     }
 }
@@ -217,20 +238,45 @@ where
     }
     fs::create_dir_all(dest_dir).await?;
     let filename = sanitize_filename(&header.filename);
+    let local_path = receive_file_chunks(
+        reader,
+        &filename,
+        header.total_bytes,
+        header.compression,
+        dest_dir,
+    )
+    .await?;
+    Ok(ReceivedFile {
+        transfer_id: header.transfer_id,
+        local_path,
+        mime_type: header.mime_type,
+        auto_open: header.auto_open,
+        total_bytes: header.total_bytes,
+    })
+}
+
+/// Receive raw/zstd chunks after a file or clipboard-file header into a
+/// unique, sanitized destination under `dest_dir`.
+pub(crate) async fn receive_file_chunks<R>(
+    reader: &mut R,
+    filename: &str,
+    total_bytes: u64,
+    compression: Compression,
+    dest_dir: &Path,
+) -> Result<PathBuf, NetError>
+where
+    R: AsyncRead + Unpin,
+{
+    fs::create_dir_all(dest_dir).await?;
+    let filename = sanitize_filename(filename);
     let final_path = unique_destination(dest_dir, &filename).await;
     let part_path = part_path_for(&final_path);
 
-    let outcome = receive_chunks(reader, &header, &part_path).await;
+    let outcome = receive_chunks(reader, total_bytes, compression, &part_path).await;
     match outcome {
         Ok(()) => {
             fs::rename(&part_path, &final_path).await?;
-            Ok(ReceivedFile {
-                transfer_id: header.transfer_id,
-                local_path: final_path,
-                mime_type: header.mime_type,
-                auto_open: header.auto_open,
-                total_bytes: header.total_bytes,
-            })
+            Ok(final_path)
         }
         Err(err) => {
             let _ = fs::remove_file(&part_path).await;
@@ -241,7 +287,8 @@ where
 
 async fn receive_chunks<R>(
     reader: &mut R,
-    header: &FileStreamHeader,
+    total_bytes: u64,
+    compression: Compression,
     part_path: &Path,
 ) -> Result<(), NetError>
 where
@@ -250,7 +297,7 @@ where
     let mut file = File::create(part_path).await?;
     let mut written: u64 = 0;
     while let Some(payload) = read_chunk(reader).await? {
-        let data = match header.compression {
+        let data = match compression {
             Compression::None => payload,
             Compression::Zstd => zstd::bulk::decompress(&payload, CHUNK_SIZE)
                 .map_err(|err| NetError::Transfer(format!("zstd decompression failed: {err}")))?,
@@ -264,19 +311,17 @@ where
         written = written
             .checked_add(data.len() as u64)
             .ok_or_else(|| NetError::Transfer("file size overflow".to_string()))?;
-        if written > header.total_bytes {
+        if written > total_bytes {
             return Err(NetError::Transfer(format!(
-                "received more than the declared {} bytes",
-                header.total_bytes
+                "received more than the declared {total_bytes} bytes"
             )));
         }
         file.write_all(&data).await?;
     }
     file.flush().await?;
-    if written != header.total_bytes {
+    if written != total_bytes {
         return Err(NetError::Transfer(format!(
-            "incomplete transfer: expected {} bytes, received {written}",
-            header.total_bytes
+            "incomplete transfer: expected {total_bytes} bytes, received {written}"
         )));
     }
     Ok(())
@@ -312,7 +357,7 @@ async fn unique_destination(dir: &Path, filename: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bridgeway_proto::{write_chunk, write_frame};
+    use bridgeway_proto::{ClipboardFileHeader, write_chunk, write_frame};
 
     #[test]
     fn selects_compression_by_mime() {
@@ -419,6 +464,28 @@ mod tests {
         assert!(matches!(err, NetError::Transfer(_)));
         let mut entries = tokio::fs::read_dir(dst.path()).await.unwrap();
         assert!(entries.next_entry().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn generic_file_reader_rejects_clipboard_file_streams() {
+        let dst = tempfile::tempdir().unwrap();
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let header = DataStreamHeader::ClipboardFile(ClipboardFileHeader {
+                offer_id: "offer-1".into(),
+                file_index: 0,
+                file_count: 1,
+                filename: "image.png".into(),
+                mime_type: "image/png".into(),
+                total_bytes: 0,
+                compression: Compression::None,
+            });
+            write_frame(&mut writer, &header).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        let err = read_file_stream(&mut reader, dst.path()).await.unwrap_err();
+        assert!(matches!(err, NetError::Transfer(_)));
     }
 
     #[tokio::test]
