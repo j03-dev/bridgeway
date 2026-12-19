@@ -19,7 +19,6 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdout, Command};
 
 const VIDEO_BITRATE_KBPS: u32 = 12_000;
-const DEFAULT_VIRTUAL_MONITOR_SIZE: (u32, u32) = (1920, 1080);
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
@@ -58,41 +57,6 @@ pub struct CaptureInfo {
     pub codec: String,
     pub encoder: H264Encoder,
     pub pipewire_node_id: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtualMonitorCapability {
-    pub supported: bool,
-    pub portal_version: u32,
-    pub advertised_source_types: u32,
-}
-
-/// Report whether the active ScreenCast portal advertises virtual monitors.
-/// This checks portal capability only; it does not create a monitor or verify
-/// that GNOME Settings can arrange it.
-pub async fn probe_virtual_monitor_capability() -> Result<VirtualMonitorCapability, MediaError> {
-    let portal = Screencast::new()
-        .await
-        .map_err(|err| MediaError::Portal(err.to_string()))?;
-    let portal_version = portal.version();
-    let source_types = portal.available_source_types().await.map_err(|err| {
-        MediaError::Portal(format!(
-            "could not read ScreenCast AvailableSourceTypes: {err}"
-        ))
-    });
-    virtual_monitor_capability(portal_version, source_types)
-}
-
-fn virtual_monitor_capability(
-    portal_version: u32,
-    source_types: Result<SourceType, MediaError>,
-) -> Result<VirtualMonitorCapability, MediaError> {
-    let source_types = source_types?;
-    Ok(VirtualMonitorCapability {
-        supported: source_types.contains(SourceType::VIRTUAL),
-        portal_version,
-        advertised_source_types: source_types.bits(),
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,13 +271,6 @@ impl CaptureSession {
         Self::start_source(window_title.into(), SourceType::WINDOW).await
     }
 
-    /// Create a portal-backed display stream. With `extend_virtual`, the portal
-    /// creates a virtual monitor; otherwise it asks the user to select a monitor.
-    pub async fn start_screen(extend_virtual: bool) -> Result<Self, MediaError> {
-        let (title, source) = screen_capture_source(extend_virtual);
-        Self::start_source(title.to_string(), source).await
-    }
-
     async fn start_source(window_title: String, source: SourceType) -> Result<Self, MediaError> {
         let portal = Screencast::new()
             .await
@@ -351,7 +308,7 @@ impl CaptureSession {
             let stream = response.streams().first().ok_or_else(|| {
                 MediaError::Unavailable("portal selected no capture stream".to_string())
             })?;
-            let (width, height) = capture_dimensions(stream.size(), source)?;
+            let (width, height) = capture_dimensions(stream.size())?;
             let node_id = stream.pipe_wire_node_id();
             let pipewire_fd = portal
                 .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -434,14 +391,6 @@ impl CaptureSession {
     }
 }
 
-fn screen_capture_source(extend_virtual: bool) -> (&'static str, SourceType) {
-    if extend_virtual {
-        ("Bridgeway Second Screen", SourceType::VIRTUAL)
-    } else {
-        ("Shared Screen", SourceType::MONITOR)
-    }
-}
-
 fn ensure_capture_source_available(
     available_sources: SourceType,
     requested_source: SourceType,
@@ -450,7 +399,6 @@ fn ensure_capture_source_available(
         return Ok(());
     }
     let requested = match requested_source {
-        SourceType::VIRTUAL => "virtual-monitor",
         SourceType::MONITOR => "monitor",
         SourceType::WINDOW => "window",
         _ => "requested",
@@ -461,19 +409,8 @@ fn ensure_capture_source_available(
     )))
 }
 
-fn capture_dimensions(
-    stream_size: Option<(i32, i32)>,
-    source: SourceType,
-) -> Result<(u32, u32), MediaError> {
+fn capture_dimensions(stream_size: Option<(i32, i32)>) -> Result<(u32, u32), MediaError> {
     let Some((width, height)) = stream_size else {
-        if source == SourceType::VIRTUAL {
-            tracing::warn!(
-                width = DEFAULT_VIRTUAL_MONITOR_SIZE.0,
-                height = DEFAULT_VIRTUAL_MONITOR_SIZE.1,
-                "ScreenCast portal omitted virtual-monitor dimensions; using a scaled default"
-            );
-            return Ok(DEFAULT_VIRTUAL_MONITOR_SIZE);
-        }
         return Err(MediaError::Unavailable(
             "portal did not provide capture dimensions".to_string(),
         ));
@@ -666,89 +603,22 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     use super::{
-        DEFAULT_VIRTUAL_MONITOR_SIZE, EncodedOutput, H264Encoder, InputCapabilities, MediaError,
-        capture_dimensions, choose_encoder, ensure_capture_source_available, screen_capture_source,
-        virtual_monitor_capability,
+        EncodedOutput, H264Encoder, InputCapabilities, MediaError, capture_dimensions,
+        choose_encoder,
     };
-    use ashpd::desktop::screencast::SourceType;
-
-    #[test]
-    fn virtual_monitor_probe_reports_advertised_support() {
-        let capability = virtual_monitor_capability(
-            4,
-            Ok(SourceType::MONITOR | SourceType::WINDOW | SourceType::VIRTUAL),
-        )
-        .unwrap();
-
-        assert!(capability.supported);
-        assert_eq!(capability.portal_version, 4);
-        assert_eq!(capability.advertised_source_types, 7);
-    }
-
-    #[test]
-    fn virtual_monitor_probe_reports_when_source_is_not_advertised() {
-        let capability =
-            virtual_monitor_capability(3, Ok(SourceType::MONITOR | SourceType::WINDOW)).unwrap();
-
-        assert!(!capability.supported);
-        assert_eq!(capability.portal_version, 3);
-        assert_eq!(capability.advertised_source_types, 3);
-    }
-
-    #[test]
-    fn virtual_monitor_probe_preserves_portal_errors() {
-        let result = virtual_monitor_capability(
-            0,
-            Err(MediaError::Portal("portal unavailable".to_string())),
-        );
-
-        assert!(matches!(result, Err(MediaError::Portal(_))));
-    }
-
-    #[test]
-    fn screen_capture_selects_virtual_or_physical_monitor_source() {
-        assert_eq!(
-            screen_capture_source(true),
-            ("Bridgeway Second Screen", SourceType::VIRTUAL)
-        );
-        assert_eq!(
-            screen_capture_source(false),
-            ("Shared Screen", SourceType::MONITOR)
-        );
-    }
-
-    #[test]
-    fn unavailable_virtual_source_has_actionable_capability_error() {
-        let error = ensure_capture_source_available(
-            SourceType::MONITOR | SourceType::WINDOW,
-            SourceType::VIRTUAL,
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("virtual-monitor capture"));
-        assert!(error.to_string().contains("AvailableSourceTypes=3"));
-    }
-
-    #[test]
-    fn virtual_capture_uses_default_size_when_portal_omits_dimensions() {
-        assert_eq!(
-            capture_dimensions(None, SourceType::VIRTUAL).unwrap(),
-            DEFAULT_VIRTUAL_MONITOR_SIZE
-        );
-    }
 
     #[test]
     fn capture_uses_portal_size_when_available() {
         assert_eq!(
-            capture_dimensions(Some((2560, 1440)), SourceType::VIRTUAL).unwrap(),
+            capture_dimensions(Some((2560, 1440))).unwrap(),
             (2560, 1440)
         );
     }
 
     #[test]
-    fn non_virtual_capture_still_requires_portal_dimensions() {
+    fn capture_requires_portal_dimensions() {
         assert!(matches!(
-            capture_dimensions(None, SourceType::WINDOW),
+            capture_dimensions(None),
             Err(MediaError::Unavailable(message))
                 if message == "portal did not provide capture dimensions"
         ));

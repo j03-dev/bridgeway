@@ -15,6 +15,11 @@ export default class BridgewayExtension extends Extension {
     enable() {
         this._enabled = true;
         this._sessions = new Map();
+        this._incomingOffers = new Map();
+        this._incomingOfferRevision = 0;
+        this._resolvedIncomingOffers = new Map();
+        this._incomingRefreshes = 0;
+        this._peerNames = new Map();
         this._pendingSignals = new Map();
         this._pendingInputStatus = new Map();
         this._pendingStarts = new Map();
@@ -30,22 +35,27 @@ export default class BridgewayExtension extends Extension {
 
         this._shareMenu = new PopupMenu.PopupSubMenuMenuItem(_('Share a Window…'));
         this._shareMenu.menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Loading devices…')));
-        this._screenMenu = new PopupMenu.PopupSubMenuMenuItem(_('Use as a Second Screen…'));
-        this._screenMenu.menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Loading devices…')));
-        for (const menu of [this._shareMenu.menu, this._screenMenu.menu])
-            menu.connect('open-state-changed', (_menu, open) => {
-                if (open)
-                    this._refreshPeers();
-            });
+        this._shareMenu.menu.connect('open-state-changed', (_menu, open) => {
+            if (open) {
+                this._refreshPeers();
+                this._refreshIncomingOffers();
+            }
+        });
         this._indicator.menu.addMenuItem(this._shareMenu);
-        this._indicator.menu.addMenuItem(this._screenMenu);
+        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._incomingSection = new PopupMenu.PopupMenuSection();
+        this._indicator.menu.addMenuItem(this._incomingSection);
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._activeSection = new PopupMenu.PopupMenuSection();
         this._indicator.menu.addMenuItem(this._activeSection);
+        this._rebuildIncomingMenu();
         this._rebuildActiveMenu();
         Main.panel.addToStatusArea(this.uuid, this._indicator);
 
-        this._connectProxy().catch(error => {
+        this._connectProxy().then(() => {
+            this._refreshIncomingOffers();
+            this._refreshPeers();
+        }).catch(error => {
             this._notify(_('Bridgeway is unavailable'), error.message);
         });
     }
@@ -57,10 +67,12 @@ export default class BridgewayExtension extends Extension {
             this._call('StopSession', new GLib.Variant('(s)', [sessionId])).catch(() => {});
         }
         this._sessions.clear();
+        this._incomingOffers.clear();
+        this._resolvedIncomingOffers.clear();
+        this._peerNames.clear();
         this._pendingSignals.clear();
         this._pendingInputStatus.clear();
         this._pendingStarts.clear();
-        this._screenMenu = null;
 
         if (this._proxy && this._signalId)
             this._proxy.disconnect(this._signalId);
@@ -119,7 +131,7 @@ export default class BridgewayExtension extends Extension {
     async _refreshPeers() {
         if (!this._enabled)
             return;
-        const menus = [this._shareMenu.menu, this._screenMenu.menu];
+        const menus = [this._shareMenu.menu];
         for (const menu of menus)
             menu.removeAll();
         try {
@@ -127,6 +139,7 @@ export default class BridgewayExtension extends Extension {
             if (!this._enabled)
                 return;
             const rows = reply.deep_unpack()[0];
+            this._peerNames = new Map(rows.map(([deviceId, name]) => [deviceId, name]));
             const peers = rows
                 .map(([deviceId, name, online]) => ({deviceId, name, online}))
                 .filter(peer => peer.online);
@@ -140,10 +153,6 @@ export default class BridgewayExtension extends Extension {
                 const windowItem = new PopupMenu.PopupMenuItem(peer.name || peer.deviceId);
                 windowItem.connect('activate', () => this._startCast(peer));
                 this._shareMenu.menu.addMenuItem(windowItem);
-
-                const screenItem = new PopupMenu.PopupMenuItem(peer.name || peer.deviceId);
-                screenItem.connect('activate', () => this._startScreenCast(peer));
-                this._screenMenu.menu.addMenuItem(screenItem);
             }
         } catch (error) {
             if (!this._enabled)
@@ -151,6 +160,41 @@ export default class BridgewayExtension extends Extension {
             for (const menu of menus)
                 menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Bridgeway daemon unavailable')));
             this._notify(_('Could not list Bridgeway PCs'), error.message);
+        }
+    }
+
+    async _refreshIncomingOffers() {
+        if (!this._enabled)
+            return;
+        const revision = this._incomingOfferRevision;
+        this._incomingRefreshes++;
+        try {
+            const reply = await this._call('GetPendingCastOffers');
+            if (!this._enabled)
+                return;
+            const rows = reply.deep_unpack()[0];
+            const offers = new Map(rows.map(([sessionId, fromDevice, title, width, height]) => [
+                sessionId,
+                {sessionId, fromDevice, title, width, height},
+            ]));
+            if (revision !== this._incomingOfferRevision) {
+                for (const [sessionId, resolvedAt] of this._resolvedIncomingOffers) {
+                    if (resolvedAt > revision)
+                        offers.delete(sessionId);
+                }
+                for (const [sessionId, offer] of this._incomingOffers) {
+                    if (!offers.has(sessionId))
+                        offers.set(sessionId, offer);
+                }
+            }
+            this._incomingOffers = offers;
+            this._rebuildIncomingMenu();
+        } catch (error) {
+            console.warn(`Bridgeway: could not refresh incoming cast offers: ${error.message}`);
+        } finally {
+            this._incomingRefreshes--;
+            if (this._incomingRefreshes === 0)
+                this._resolvedIncomingOffers.clear();
         }
     }
 
@@ -178,6 +222,7 @@ export default class BridgewayExtension extends Extension {
             }
             const session = {
                 kind: 'window',
+                role: 'source',
                 source,
                 title,
                 peerName: peer.name || peer.deviceId,
@@ -207,65 +252,41 @@ export default class BridgewayExtension extends Extension {
         }
     }
 
-    async _startScreenCast(peer) {
-        this._pendingStarts.set(
-            peer.deviceId,
-            (this._pendingStarts.get(peer.deviceId) ?? 0) + 1
-        );
-        try {
-            const reply = await this._call(
-                'CastScreen',
-                new GLib.Variant('(sb)', [peer.deviceId, true])
-            );
-            const [sessionId] = reply.deep_unpack();
-            if (!this._enabled) {
-                this._call('StopSession', new GLib.Variant('(s)', [sessionId])).catch(() => {});
-                return;
-            }
-            const session = {
-                kind: 'screen',
-                title: _('Second screen'),
-                peerName: peer.name || peer.deviceId,
-                minimizedByUs: false,
-            };
-            this._sessions.set(sessionId, session);
-            this._rebuildActiveMenu();
-
-            const earlySignal = this._pendingSignals.get(sessionId);
-            if (earlySignal) {
-                this._pendingSignals.delete(sessionId);
-                this._applySessionState(sessionId, earlySignal.state);
-            }
-            const earlyInputStatus = this._pendingInputStatus.get(sessionId);
-            if (earlyInputStatus) {
-                this._pendingInputStatus.delete(sessionId);
-                this._showInputStatus(
-                    earlyInputStatus.keyboard,
-                    earlyInputStatus.pointer,
-                    earlyInputStatus.detail
-                );
-            }
-        } catch (error) {
-            this._notify(
-                _('Could not start second screen'),
-                `${error.message}\n${_('For an interactive fallback, use Share a Window…')}`
-            );
-        } finally {
-            const pending = this._pendingStarts.get(peer.deviceId) ?? 0;
-            if (pending <= 1)
-                this._pendingStarts.delete(peer.deviceId);
-            else
-                this._pendingStarts.set(peer.deviceId, pending - 1);
-        }
-    }
-
     _onSignal(name, parameters) {
         if (!this._enabled)
             return;
         const values = parameters.deep_unpack();
         if (name === 'DeviceStatusChanged') {
-            if (this._shareMenu.menu.isOpen || this._screenMenu.menu.isOpen)
+            if (this._shareMenu.menu.isOpen)
                 this._refreshPeers();
+            return;
+        }
+        if (name === 'IncomingCastOffered') {
+            const [sessionId, fromDevice, title, width, height] = values;
+            this._incomingOffers.set(sessionId, {sessionId, fromDevice, title, width, height});
+            this._incomingOfferRevision++;
+            this._resolvedIncomingOffers.delete(sessionId);
+            this._rebuildIncomingMenu();
+            const peerName = this._peerNames.get(fromDevice) || fromDevice;
+            this._notify(
+                _('Incoming window cast'),
+                `${peerName} wants to share “${title}”. Open Bridgeway to accept or decline.`
+            );
+            return;
+        }
+        if (name === 'IncomingCastStarted') {
+            const [sessionId, fromDevice, title] = values;
+            this._incomingOffers.delete(sessionId);
+            this._markOfferResolved(sessionId);
+            this._sessions.set(sessionId, {
+                kind: 'window',
+                role: 'receiver',
+                title,
+                peerName: this._peerNames.get(fromDevice) || fromDevice,
+                minimizedByUs: false,
+            });
+            this._rebuildIncomingMenu();
+            this._rebuildActiveMenu();
             return;
         }
         if (name === 'CastInputStatus') {
@@ -281,6 +302,12 @@ export default class BridgewayExtension extends Extension {
             return;
 
         const [sessionId, deviceId, state] = values;
+        if (state === 'stopped' || state === 'rejected') {
+            if (this._incomingOffers.delete(sessionId)) {
+                this._markOfferResolved(sessionId);
+                this._rebuildIncomingMenu();
+            }
+        }
         if (!this._sessions.has(sessionId)) {
             if ((this._pendingStarts.get(deviceId) ?? 0) > 0)
                 this._pendingSignals.set(sessionId, {state});
@@ -295,14 +322,15 @@ export default class BridgewayExtension extends Extension {
             return;
 
         if (state === 'active') {
-            if (session.kind === 'window' && !session.source.minimized) {
+            if (session.role === 'source' && session.kind === 'window' &&
+                session.source && !session.source.minimized) {
                 session.source.minimize();
                 session.minimizedByUs = true;
             }
-            if (session.kind === 'screen') {
+            if (session.role === 'receiver') {
                 this._notify(
-                    _('Second screen connected'),
-                    _('Open Settings → Displays and position the Bridgeway monitor where you want it.')
+                    _('Viewing shared window'),
+                    `${session.peerName} is sharing “${session.title}”.`
                 );
             } else {
                 this._notify(_('Window shared'), _('The receiver accepted the cast.'));
@@ -322,8 +350,13 @@ export default class BridgewayExtension extends Extension {
         );
     }
 
+    _markOfferResolved(sessionId) {
+        this._incomingOfferRevision++;
+        this._resolvedIncomingOffers.set(sessionId, this._incomingOfferRevision);
+    }
+
     _restoreSource(session) {
-        if (!session.minimizedByUs)
+        if (!session.minimizedByUs || !session.source)
             return;
         try {
             if (session.source.minimized)
@@ -344,24 +377,62 @@ export default class BridgewayExtension extends Extension {
         }
 
         for (const [sessionId, session] of this._sessions) {
-            const label = session.kind === 'screen'
-                ? `${_('Stop second screen')} → ${session.peerName}`
-                : `${_('Stop sharing')} “${session.title}” → ${session.peerName}`;
+            const action = session.role === 'receiver' ? _('Stop viewing') : _('Stop sharing');
+            const label = `${action} “${session.title}” → ${session.peerName}`;
             const item = new PopupMenu.PopupMenuItem(label);
             item.connect('activate', () => {
                 this._call('StopSession', new GLib.Variant('(s)', [sessionId])).catch(error => {
                     this._restoreSource(session);
                     this._sessions.delete(sessionId);
                     this._rebuildActiveMenu();
-                    this._notify(
-                        session.kind === 'screen'
-                            ? _('Could not stop second screen')
-                            : _('Could not stop window cast'),
-                        error.message
-                    );
+                    this._notify(_('Could not stop window cast'), error.message);
                 });
             });
             this._activeSection.addMenuItem(item);
+        }
+    }
+
+    _rebuildIncomingMenu() {
+        this._incomingSection.removeAll();
+        if (this._incomingOffers.size === 0) {
+            this._incomingSection.addMenuItem(
+                new PopupMenu.PopupMenuItem(_('No incoming cast requests'))
+            );
+            return;
+        }
+
+        for (const [sessionId, offer] of this._incomingOffers) {
+            const peerName = this._peerNames.get(offer.fromDevice) || offer.fromDevice;
+            const request = new PopupMenu.PopupSubMenuMenuItem(
+                `${peerName}: “${offer.title}” (${offer.width}×${offer.height})`
+            );
+            const accept = new PopupMenu.PopupMenuItem(_('Accept'));
+            accept.connect('activate', () => this._respondToOffer(sessionId, true));
+            const decline = new PopupMenu.PopupMenuItem(_('Decline'));
+            decline.connect('activate', () => this._respondToOffer(sessionId, false));
+            request.menu.addMenuItem(accept);
+            request.menu.addMenuItem(decline);
+            this._incomingSection.addMenuItem(request);
+        }
+    }
+
+    async _respondToOffer(sessionId, accept) {
+        if (!this._incomingOffers.has(sessionId))
+            return;
+        try {
+            await this._call(
+                accept ? 'AcceptCast' : 'RejectCast',
+                new GLib.Variant('(s)', [sessionId])
+            );
+            this._incomingOffers.delete(sessionId);
+            this._markOfferResolved(sessionId);
+            this._rebuildIncomingMenu();
+        } catch (error) {
+            this._notify(
+                accept ? _('Could not accept window cast') : _('Could not decline window cast'),
+                error.message
+            );
+            this._refreshIncomingOffers();
         }
     }
 

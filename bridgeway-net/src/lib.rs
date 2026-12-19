@@ -1150,7 +1150,6 @@ async fn handle_connection(
         capabilities: capabilities::CLIPBOARD
             | capabilities::FILE_TRANSFER
             | capabilities::WINDOW_CAST
-            | capabilities::SCREEN_CAST
             | capabilities::INPUT_RELAY,
         cert_fingerprint: config.identity.cert_fingerprint.clone(),
     };

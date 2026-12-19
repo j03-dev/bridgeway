@@ -224,26 +224,29 @@ impl Daemon {
             .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
-    async fn cast_screen(
-        &self,
-        device_id: String,
-        extend_virtual: bool,
-    ) -> zbus::fdo::Result<String> {
-        validate_cast_screen_args(&device_id)?;
+    async fn get_pending_cast_offers(&self) -> Vec<(String, String, String, u32, u32)> {
+        self.casts.pending_offers().await
+    }
+
+    async fn accept_cast(&self, session_id: String) -> zbus::fdo::Result<()> {
         self.casts
-            .start_screen_cast(&device_id, extend_virtual)
+            .accept_incoming_cast(&session_id)
             .await
-            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+            .map_err(cast_error_to_dbus)
+    }
+
+    async fn reject_cast(&self, session_id: String) -> zbus::fdo::Result<()> {
+        self.casts
+            .reject_incoming_cast(&session_id)
+            .await
+            .map_err(cast_error_to_dbus)
     }
 
     async fn stop_session(&self, session_id: String) -> zbus::fdo::Result<()> {
         self.casts
             .stop_session(&session_id)
             .await
-            .map_err(|err| match err {
-                CastError::UnknownSession(_) => zbus::fdo::Error::InvalidArgs(err.to_string()),
-                _ => zbus::fdo::Error::Failed(err.to_string()),
-            })
+            .map_err(cast_error_to_dbus)
     }
 
     #[zbus(signal)]
@@ -274,6 +277,16 @@ impl Daemon {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    async fn incoming_cast_offered(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        session_id: String,
+        from_device: String,
+        title: String,
+        width: u32,
+        height: u32,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     async fn cast_session_changed(
         emitter: &zbus::object_server::SignalEmitter<'_>,
         session_id: String,
@@ -292,19 +305,19 @@ impl Daemon {
     ) -> zbus::Result<()>;
 }
 
+fn cast_error_to_dbus(err: CastError) -> zbus::fdo::Error {
+    match &err {
+        CastError::UnknownSession(_) | CastError::InvalidDecision(_) => {
+            zbus::fdo::Error::InvalidArgs(err.to_string())
+        }
+        _ => zbus::fdo::Error::Failed(err.to_string()),
+    }
+}
+
 fn validate_cast_window_args(device_id: &str, window_title: &str) -> zbus::fdo::Result<()> {
     if device_id.trim().is_empty() || window_title.len() > 1024 {
         return Err(zbus::fdo::Error::InvalidArgs(
             "invalid target device or window title".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_cast_screen_args(device_id: &str) -> zbus::fdo::Result<()> {
-    if device_id.trim().is_empty() {
-        return Err(zbus::fdo::Error::InvalidArgs(
-            "target device must not be empty".to_string(),
         ));
     }
     Ok(())
@@ -342,9 +355,7 @@ fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        device_label, resolve_file_uri, validate_cast_screen_args, validate_cast_window_args,
-    };
+    use super::{device_label, resolve_file_uri, validate_cast_window_args};
 
     #[test]
     fn device_labels_show_the_hostname_without_a_device_id_suffix() {
@@ -371,11 +382,5 @@ mod tests {
         assert!(validate_cast_window_args("device-1", "Editor").is_ok());
         assert!(validate_cast_window_args("", "Editor").is_err());
         assert!(validate_cast_window_args("device-1", &"x".repeat(1025)).is_err());
-    }
-
-    #[test]
-    fn validates_cast_screen_dbus_arguments() {
-        assert!(validate_cast_screen_args("device-1").is_ok());
-        assert!(validate_cast_screen_args("").is_err());
     }
 }

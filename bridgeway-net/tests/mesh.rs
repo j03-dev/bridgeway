@@ -475,8 +475,8 @@ async fn two_peers_discover_and_connect() {
         .offer_cast(
             "bbbbbbbbbbbbbbbb",
             "cast-active".to_string(),
-            CastKind::Screen,
-            "Bridgeway Second Screen".to_string(),
+            CastKind::Window,
+            "Editor".to_string(),
             1280,
             720,
             "video/x-h264".to_string(),

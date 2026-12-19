@@ -1,6 +1,5 @@
 #[cfg(feature = "gtk-ui")]
 fn main() {
-    use bridgeway_proto::CastKind;
     use bridgeway_viewer::{WindowOffer, gtk_ui};
 
     let value = |name: &str| {
@@ -13,15 +12,9 @@ fn main() {
     };
     let parse_required = |name: &str| value(name).ok_or_else(|| format!("missing {name}"));
     let parse = || -> Result<WindowOffer, String> {
-        let kind = match value("--kind").as_deref().unwrap_or("window") {
-            "window" => CastKind::Window,
-            "screen" => CastKind::Screen,
-            other => return Err(format!("invalid --kind: {other}")),
-        };
-        WindowOffer::new_with_kind(
+        WindowOffer::new(
             parse_required("--from")?,
             parse_required("--session")?,
-            kind,
             parse_required("--title")?,
             parse_required("--width")?
                 .parse()
