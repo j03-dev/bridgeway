@@ -601,7 +601,7 @@ impl CastManager {
             let session_id = session_id.clone();
             let peer_id = peer_id.clone();
             tokio::spawn(async move {
-                match RemoteInputSession::start(info.pipewire_node_id).await {
+                match RemoteInputSession::start(&info).await {
                     Ok(remote_input) => {
                         let capabilities = remote_input.capabilities();
                         let active = {

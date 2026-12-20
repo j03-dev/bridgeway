@@ -122,9 +122,23 @@ fn normalize_pointer(
         return None;
     }
     Some((
-        ((x - left) / image_width) as f32,
-        ((y - top) / image_height) as f32,
+        (((x - left) / image_width) as f32).clamp(0.0, 1.0),
+        (((y - top) / image_height) as f32).clamp(0.0, 1.0),
     ))
+}
+
+/// Convert a GTK scroll delta into bounded discrete steps accepted by the mesh protocol.
+#[cfg(any(feature = "gtk-ui", test))]
+fn quantize_scroll_steps(delta: f64) -> Option<i32> {
+    if !delta.is_finite() || delta.abs() < f64::EPSILON {
+        return None;
+    }
+    let steps = if delta.round() == 0.0 {
+        delta.signum() as i32
+    } else {
+        delta.round() as i32
+    };
+    Some(steps.clamp(-20, 20))
 }
 
 #[cfg(any(feature = "gtk-ui", test))]
@@ -311,6 +325,7 @@ pub mod gtk_ui {
             let click_picture = picture.clone();
             let click = gtk4::GestureClick::new();
             click.connect_pressed(move |gesture, _presses, x, y| {
+                click_picture.grab_focus();
                 let Some(button) = linux_button_code(gesture.current_button()) else {
                     return;
                 };
@@ -361,13 +376,8 @@ pub mod gtk_ui {
             scroll.connect_scroll(move |_controller, dx, dy| {
                 let (x_norm, y_norm) = scroll_pointer.get();
                 for (delta, axis) in [(dy, 0_u8), (dx, 1_u8)] {
-                    if delta.abs() < f64::EPSILON {
+                    let Some(steps) = crate::quantize_scroll_steps(delta) else {
                         continue;
-                    }
-                    let steps = if delta.round() == 0.0 {
-                        delta.signum() as i32
-                    } else {
-                        delta.round() as i32
                     };
                     emit_message(&ViewerMessage::Input {
                         event_type: InputEventType::Scroll,
@@ -407,7 +417,7 @@ pub mod gtk_ui {
                     state: 0,
                 });
             });
-            picture.add_controller(keys);
+            window.add_controller(keys);
 
             let picture_for_frames = picture.clone();
             let frame_rx = frame_rx.clone();
@@ -589,7 +599,8 @@ mod tests {
 
     use super::{
         ViewerMessage, ViewerSession, ViewerState, WindowOffer, decoder_pipeline_arguments,
-        fitted_window_size, gtk_application_arguments, normalize_pointer, source_covers_monitor,
+        fitted_window_size, gtk_application_arguments, normalize_pointer, quantize_scroll_steps,
+        source_covers_monitor,
     };
 
     fn offer() -> WindowOffer {
@@ -622,6 +633,17 @@ mod tests {
             normalize_pointer(f64::NAN, 250.0, 1000.0, 500.0, 1920, 1080),
             None
         );
+    }
+
+    #[test]
+    fn scroll_steps_ignore_non_finite_and_clamp_smooth_deltas() {
+        assert_eq!(quantize_scroll_steps(0.0), None);
+        assert_eq!(quantize_scroll_steps(f64::NAN), None);
+        assert_eq!(quantize_scroll_steps(f64::INFINITY), None);
+        assert_eq!(quantize_scroll_steps(0.2), Some(1));
+        assert_eq!(quantize_scroll_steps(-0.2), Some(-1));
+        assert_eq!(quantize_scroll_steps(42.7), Some(20));
+        assert_eq!(quantize_scroll_steps(-85.0), Some(-20));
     }
 
     #[test]

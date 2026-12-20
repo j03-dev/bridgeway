@@ -66,6 +66,8 @@ pub struct CaptureInfo {
     pub window_title: String,
     pub width: u32,
     pub height: u32,
+    pub crop_left: u32,
+    pub crop_top: u32,
     pub codec: String,
     pub encoder: H264Encoder,
     pub pipewire_node_id: u32,
@@ -98,10 +100,14 @@ pub struct RemoteInputSession {
     session: ashpd::desktop::Session<RemoteDesktop>,
     capabilities: InputCapabilities,
     pipewire_node_id: u32,
+    crop_left: u32,
+    crop_top: u32,
+    width: u32,
+    height: u32,
 }
 
 impl RemoteInputSession {
-    pub async fn start(pipewire_node_id: u32) -> Result<Self, MediaError> {
+    pub async fn start(info: &CaptureInfo) -> Result<Self, MediaError> {
         let remote = RemoteDesktop::new()
             .await
             .map_err(|err| MediaError::InputUnavailable(err.to_string()))?;
@@ -149,7 +155,11 @@ impl RemoteInputSession {
             remote,
             session,
             capabilities,
-            pipewire_node_id,
+            pipewire_node_id: info.pipewire_node_id,
+            crop_left: info.crop_left,
+            crop_top: info.crop_top,
+            width: info.width,
+            height: info.height,
         })
     }
 
@@ -181,12 +191,20 @@ impl RemoteInputSession {
                         "pointer access was denied".to_string(),
                     ));
                 }
+                let (x, y) = stream_pointer_coordinates(
+                    x_norm,
+                    y_norm,
+                    self.crop_left,
+                    self.crop_top,
+                    self.width,
+                    self.height,
+                );
                 self.remote
                     .notify_pointer_motion_absolute(
                         &self.session,
                         self.pipewire_node_id,
-                        f64::from(x_norm),
-                        f64::from(y_norm),
+                        x,
+                        y,
                         NotifyPointerMotionAbsoluteOptions::default(),
                     )
                     .await
@@ -408,6 +426,8 @@ impl CaptureSession {
                 window_title: window_title.into(),
                 width: geometry.width,
                 height: geometry.height,
+                crop_left: geometry.crop_left,
+                crop_top: geometry.crop_top,
                 codec: "video/x-h264".to_string(),
                 encoder,
                 pipewire_node_id: node_id,
@@ -441,6 +461,19 @@ impl CaptureSession {
             .await
             .map_err(|err| MediaError::Portal(err.to_string()))
     }
+}
+
+fn stream_pointer_coordinates(
+    x_norm: f32,
+    y_norm: f32,
+    crop_left: u32,
+    crop_top: u32,
+    width: u32,
+    height: u32,
+) -> (f64, f64) {
+    let x = f64::from(crop_left) + f64::from(x_norm.clamp(0.0, 1.0)) * f64::from(width.max(1));
+    let y = f64::from(crop_top) + f64::from(y_norm.clamp(0.0, 1.0)) * f64::from(height.max(1));
+    (x, y)
 }
 
 fn ensure_capture_source_available(
@@ -997,5 +1030,17 @@ mod tests {
         assert!(source.next_chunk().await.unwrap().is_none());
         writer_task.await.unwrap();
         assert_eq!(output, b"encoded h264 output");
+    }
+
+    #[test]
+    fn maps_normalized_pointer_into_cropped_stream_coordinates() {
+        assert_eq!(
+            super::stream_pointer_coordinates(0.5, 0.25, 24, 36, 1200, 800),
+            (624.0, 236.0)
+        );
+        assert_eq!(
+            super::stream_pointer_coordinates(0.0, 1.0, 0, 0, 1920, 1080),
+            (0.0, 1080.0)
+        );
     }
 }
