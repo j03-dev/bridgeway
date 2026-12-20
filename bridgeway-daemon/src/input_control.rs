@@ -24,6 +24,12 @@ use crate::{INTERFACE, InputControlStatus, OBJECT_PATH};
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
+const KEY_LEFT_ALT: u32 = 56;
+const KEY_RIGHT_ALT: u32 = 100;
+const KEY_LEFT_ARROW: u32 = 105;
+const KEY_LEFT_META: u32 = 125;
+const KEY_RIGHT_META: u32 = 126;
+
 fn new_session_id() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -172,6 +178,7 @@ impl InputControlManager {
             source_unavailable: None,
             source_dims: (0, 0),
             outgoing: None,
+            source_keys_pressed: HashSet::new(),
             incoming: None,
             pending_incoming: None,
             injector: None,
@@ -232,6 +239,7 @@ struct Coordinator {
     source_unavailable: Option<String>,
     source_dims: (u32, u32),
     outgoing: Option<OutgoingSession>,
+    source_keys_pressed: HashSet<u32>,
     incoming: Option<IncomingSession>,
     pending_incoming: Option<PendingIncoming>,
     injector: Option<RemoteInputSession>,
@@ -308,9 +316,11 @@ impl Coordinator {
                 edge: outgoing.edge.clone(),
                 session_id: outgoing.session_id.clone(),
                 detail: if outgoing.accepted {
-                    "relaying local input".to_string()
+                    "relaying input; cross the reciprocal edge to return, or press Super+Alt+Left"
+                        .to_string()
                 } else {
-                    "waiting for peer to accept input handoff".to_string()
+                    "waiting for peer to accept input handoff; press Super+Alt+Left to cancel"
+                        .to_string()
                 },
             };
         }
@@ -473,6 +483,7 @@ impl Coordinator {
                 edge,
                 cursor_position,
             } => {
+                self.source_keys_pressed.clear();
                 let Some(edge) = edge else {
                     tracing::warn!(
                         "Universal Control: capture activated on unknown barrier {barrier_id:?}"
@@ -487,6 +498,43 @@ impl Coordinator {
                 if self.outgoing.is_some() {
                     tracing::warn!(
                         "Universal Control: ignoring capture activation on {edge} while a handoff is already active"
+                    );
+                    self.release_source(
+                        activation_id,
+                        release_cursor_position(cursor_position, Some(edge.as_str())),
+                    )
+                    .await;
+                    return;
+                }
+                let return_session = {
+                    let edges = self.edges.lock().await;
+                    self.incoming.as_ref().and_then(|incoming| {
+                        is_return_edge(Some(&incoming.peer_id), &edges, &edge)
+                            .then(|| (incoming.peer_id.clone(), incoming.session_id.clone()))
+                    })
+                };
+                if let Some((peer_id, session_id)) = return_session {
+                    let incoming = self.incoming.take().expect("return session was checked");
+                    if let Err(err) = self.mesh.send_input_release(&peer_id, &session_id).await {
+                        tracing::warn!(
+                            "Universal Control: failed to signal return to {peer_id} for {session_id}: {err}"
+                        );
+                    }
+                    self.release_pressed_input(incoming).await;
+                    self.release_source(
+                        activation_id,
+                        release_cursor_position(cursor_position, Some(edge.as_str())),
+                    )
+                    .await;
+                    tracing::info!(
+                        "Universal Control: pointer crossed reciprocal {edge} edge; returned control to {peer_id}"
+                    );
+                    self.sync_status().await;
+                    return;
+                }
+                if self.incoming.is_some() {
+                    tracing::warn!(
+                        "Universal Control: ignoring capture on {edge} during an incoming session; assign this edge back to the controlling peer to return control"
                     );
                     self.release_source(
                         activation_id,
@@ -578,6 +626,23 @@ impl Coordinator {
     }
 
     async fn relay_captured_input(&mut self, input: CaptureInput) {
+        if self.outgoing.is_none() {
+            return;
+        }
+        if is_local_release_shortcut(&input, &mut self.source_keys_pressed) {
+            let Some(session_id) = self
+                .outgoing
+                .as_ref()
+                .map(|outgoing| outgoing.session_id.clone())
+            else {
+                return;
+            };
+            tracing::info!(
+                "Universal Control: local release shortcut pressed; returning cursor to this device"
+            );
+            self.release_session(&session_id).await;
+            return;
+        }
         let Some(outgoing) = self.outgoing.as_ref() else {
             return;
         };
@@ -1047,6 +1112,33 @@ fn capture_input_to_relay(input: CaptureInput) -> Option<InputRelayEvent> {
     }
 }
 
+fn is_local_release_shortcut(input: &CaptureInput, pressed_keys: &mut HashSet<u32>) -> bool {
+    let CaptureInput::Key { keycode, pressed } = input else {
+        return false;
+    };
+    if *pressed {
+        pressed_keys.insert(*keycode);
+    } else {
+        pressed_keys.remove(keycode);
+    }
+    *pressed
+        && *keycode == KEY_LEFT_ARROW
+        && (pressed_keys.contains(&KEY_LEFT_META) || pressed_keys.contains(&KEY_RIGHT_META))
+        && (pressed_keys.contains(&KEY_LEFT_ALT) || pressed_keys.contains(&KEY_RIGHT_ALT))
+}
+
+fn is_return_edge(
+    incoming_peer_id: Option<&str>,
+    edges: &HashMap<String, String>,
+    edge: &str,
+) -> bool {
+    incoming_peer_id.is_some_and(|peer_id| {
+        edges
+            .get(peer_id)
+            .is_some_and(|assigned_edge| assigned_edge == edge)
+    })
+}
+
 fn release_cursor_position(
     cursor_position: Option<(f32, f32)>,
     edge: Option<&str>,
@@ -1064,7 +1156,9 @@ fn release_cursor_position(
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_input_to_relay, release_cursor_position};
+    use super::{
+        capture_input_to_relay, is_local_release_shortcut, is_return_edge, release_cursor_position,
+    };
     use bridgeway_media::CaptureInput;
     use bridgeway_net::InputRelayEvent;
     use bridgeway_proto::PointerAxis;
@@ -1123,5 +1217,77 @@ mod tests {
             Some((1.0, 50.0))
         );
         assert_eq!(release_cursor_position(None, Some("left")), None);
+    }
+
+    #[test]
+    fn local_release_shortcut_requires_meta_alt_and_left_arrow() {
+        let mut pressed_keys = std::collections::HashSet::new();
+        assert!(!is_local_release_shortcut(
+            &CaptureInput::Key {
+                keycode: 125,
+                pressed: true
+            },
+            &mut pressed_keys
+        ));
+        assert!(!is_local_release_shortcut(
+            &CaptureInput::Key {
+                keycode: 56,
+                pressed: true
+            },
+            &mut pressed_keys
+        ));
+        assert!(is_local_release_shortcut(
+            &CaptureInput::Key {
+                keycode: 105,
+                pressed: true
+            },
+            &mut pressed_keys
+        ));
+        assert!(!is_local_release_shortcut(
+            &CaptureInput::Key {
+                keycode: 105,
+                pressed: false
+            },
+            &mut pressed_keys
+        ));
+    }
+
+    #[test]
+    fn local_release_shortcut_accepts_right_side_modifiers() {
+        let mut pressed_keys = std::collections::HashSet::new();
+        is_local_release_shortcut(
+            &CaptureInput::Key {
+                keycode: 126,
+                pressed: true,
+            },
+            &mut pressed_keys,
+        );
+        is_local_release_shortcut(
+            &CaptureInput::Key {
+                keycode: 100,
+                pressed: true,
+            },
+            &mut pressed_keys,
+        );
+        assert!(is_local_release_shortcut(
+            &CaptureInput::Key {
+                keycode: 105,
+                pressed: true
+            },
+            &mut pressed_keys
+        ));
+    }
+
+    #[test]
+    fn return_requires_the_incoming_peer_to_own_the_crossed_edge() {
+        let edges = std::collections::HashMap::from([
+            ("pc-a".to_string(), "left".to_string()),
+            ("pc-c".to_string(), "right".to_string()),
+        ]);
+
+        assert!(is_return_edge(Some("pc-a"), &edges, "left"));
+        assert!(!is_return_edge(Some("pc-c"), &edges, "left"));
+        assert!(!is_return_edge(Some("pc-a"), &edges, "right"));
+        assert!(!is_return_edge(None, &edges, "left"));
     }
 }

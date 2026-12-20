@@ -13,9 +13,10 @@ with the goal of Handoff/AirDrop-like behavior:
 Universal Control MVP.** Identity, discovery, TOFU trust, the QUIC mesh, cloud
 sync of `trusted-devices.json`, file/image transfer, clipboard sync, and
 interactive window casting work. Universal Control relays relative pointer,
-button, scroll and keyboard input across assigned screen edges (no absolute
-warp/auto-handback yet). Screen/second-screen casting is not part of this
-milestone. See [Roadmap](#roadmap).
+button, scroll and keyboard input across assigned screen edges, with automatic
+return through a reciprocal edge; absolute cursor mapping is not implemented.
+Screen/second-screen casting is not part of this milestone. See
+[Roadmap](#roadmap).
 
 ## Current status
 
@@ -34,7 +35,7 @@ milestone. See [Roadmap](#roadmap).
 | Universal Clipboard (portal lazy fetch, xclip/`wl-clipboard`/file fallback, file-list copy) | ✅ Implemented |
 | GNOME Shell Quick Settings, edge drop zones, Nautilus menu | ⏳ Phase 3 |
 | Window cast, GTK4 viewer | ✅ Implemented |
-| Universal Control / libei | ✅ MVP (relative motion, buttons, scroll, keys; no absolute warp/auto-handback) |
+| Universal Control / libei | ✅ MVP (relative motion, buttons, scroll, keys, reciprocal-edge return; no absolute cursor mapping) |
 
 ## How it works
 
@@ -152,14 +153,22 @@ milestone. See [Roadmap](#roadmap).
   in both directions. Capture uses `org.freedesktop.portal.InputCapture` + EIS
   through `reis` on a dedicated thread; injection uses
   `NotifyPointerMotion` / buttons / axis and `NotifyKeyboardKeycode` (not
-  keysym). Releasing capture or ending the session (`bridgewayctl uc
-  release`, the source capture ending, or peer disconnect) sends `InputRelease`
-  and releases pressed keys/buttons on the receiver. `GetInputControlStatus`
+  keysym). Releasing capture or ending the session (`Super+Alt+Left` on the
+  source PC, `bridgewayctl uc release`, the source capture ending, or peer
+  disconnect) sends `InputRelease` and releases pressed keys/buttons on the
+  receiver. The shortcut restores the source cursor just inside its assigned
+  edge. To return by moving the pointer back across a screen edge, assign an
+  edge on PC B to PC A as well (for example, A's `right` edge to B and B's
+  `left` edge to A). When the injected pointer reaches that reciprocal edge,
+  B ends the input session and A restores its cursor. Both PCs need working
+  InputCapture and RemoteDesktop portal permissions for two-way control. The
+  pointer is hidden on A while its capture is active; cursor positions are not
+  mapped between displays, so the source cursor returns to where it entered
+  the handoff. `GetInputControlStatus`
   and `InputControlChanged` expose state
   (`idle | starting | waiting | active | incoming | unavailable`), peer, edge,
-  session and detail. This MVP has no absolute cursor warp or automatic
-  hand-back when crossing a remote screen edge, and GNOME Shell edge/status
-  UI is still Phase 3.
+  session and detail. Absolute cursor mapping and GNOME Shell edge/status UI
+  are still follow-ups; live two-PC portal behavior remains to be validated.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
   bidirectional control stream (`bridgeway-proto`); unidirectional data
   streams start with a tagged `DataStreamHeader` (`File(FileStreamHeader)` or
@@ -185,9 +194,10 @@ milestone. See [Roadmap](#roadmap).
   `BRIDGEWAY_DEV_ACCOUNT_FINGERPRINT` for local dev testing).
 - **Portals for Universal Control**: `org.freedesktop.portal.InputCapture`
   (with EIS support) on the capturing PC and
-  `org.freedesktop.portal.RemoteDesktop` on the receiving PC. On GNOME these
-  are provided by `xdg-desktop-portal-gnome`; compositors without the
-  InputCapture portal report `input control: unavailable`.
+  `org.freedesktop.portal.RemoteDesktop` on the receiving PC. For two-way
+  control with automatic return, both PCs need both portal permissions. On
+  GNOME these are provided by `xdg-desktop-portal-gnome`; compositors without
+  the InputCapture portal report `input control: unavailable`.
 - **Clipboard & media auto-open (optional/recommended)**: `xclip`,
   `wl-clipboard`, `mpv` (video), `loupe` (images; `totem` fallback).
 - LAN multicast DNS reachable; allow inbound UDP on the daemon's advertised
@@ -289,9 +299,12 @@ In another terminal:
 # Send a file; --show requests auto-open on the receiver
 ./target/release/bridgewayctl send --to "<device_id or hostname>" ./screenshot.png
 ./target/release/bridgewayctl send --show --to "<device_id or hostname>" ./video.mp4
-# Universal Control: status, edge assignment and release
+# Universal Control: configure reciprocal edges on both PCs for two-way control
 ./target/release/bridgewayctl uc status
+# On PC A, assign its right edge to PC B
 ./target/release/bridgewayctl uc edge "<device_id or hostname>" right
+# On PC B, assign its left edge to PC A
+./target/release/bridgewayctl uc edge "<device_id or hostname>" left
 ./target/release/bridgewayctl uc release
 ```
 
