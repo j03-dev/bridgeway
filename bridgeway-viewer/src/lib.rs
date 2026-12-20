@@ -80,6 +80,19 @@ fn fitted_window_size(
 }
 
 #[cfg(any(feature = "gtk-ui", test))]
+fn source_covers_monitor(
+    source_width: u32,
+    source_height: u32,
+    monitor_width: u32,
+    monitor_height: u32,
+    scale_factor: i32,
+) -> bool {
+    let scale = u32::try_from(scale_factor.max(1)).unwrap_or(1);
+    source_width >= monitor_width.saturating_mul(scale)
+        && source_height >= monitor_height.saturating_mul(scale)
+}
+
+#[cfg(any(feature = "gtk-ui", test))]
 fn normalize_pointer(
     x: f64,
     y: f64,
@@ -109,9 +122,23 @@ fn normalize_pointer(
         return None;
     }
     Some((
-        ((x - left) / image_width) as f32,
-        ((y - top) / image_height) as f32,
+        (((x - left) / image_width) as f32).clamp(0.0, 1.0),
+        (((y - top) / image_height) as f32).clamp(0.0, 1.0),
     ))
+}
+
+/// Convert a GTK scroll delta into bounded discrete steps accepted by the mesh protocol.
+#[cfg(any(feature = "gtk-ui", test))]
+fn quantize_scroll_steps(delta: f64) -> Option<i32> {
+    if !delta.is_finite() || delta.abs() < f64::EPSILON {
+        return None;
+    }
+    let steps = if delta.round() == 0.0 {
+        delta.signum() as i32
+    } else {
+        delta.round() as i32
+    };
+    Some(steps.clamp(-20, 20))
 }
 
 #[cfg(any(feature = "gtk-ui", test))]
@@ -231,9 +258,16 @@ pub mod gtk_ui {
         let app = gtk4::Application::builder()
             .application_id("org.bridgeway.Viewer")
             .build();
-        let (max_width, max_height) = maximum_viewer_size();
+        let (max_width, max_height, monitor_scale) = primary_monitor_geometry();
         let (viewer_width, viewer_height) =
             crate::fitted_window_size(offer.width, offer.height, max_width, max_height);
+        let fullscreen = crate::source_covers_monitor(
+            offer.width,
+            offer.height,
+            max_width,
+            max_height,
+            monitor_scale,
+        );
         let activation_offer = offer.clone();
         let frame_rx = Rc::new(RefCell::new(frame_rx));
         app.connect_activate(move |app| {
@@ -291,6 +325,7 @@ pub mod gtk_ui {
             let click_picture = picture.clone();
             let click = gtk4::GestureClick::new();
             click.connect_pressed(move |gesture, _presses, x, y| {
+                click_picture.grab_focus();
                 let Some(button) = linux_button_code(gesture.current_button()) else {
                     return;
                 };
@@ -341,13 +376,8 @@ pub mod gtk_ui {
             scroll.connect_scroll(move |_controller, dx, dy| {
                 let (x_norm, y_norm) = scroll_pointer.get();
                 for (delta, axis) in [(dy, 0_u8), (dx, 1_u8)] {
-                    if delta.abs() < f64::EPSILON {
+                    let Some(steps) = crate::quantize_scroll_steps(delta) else {
                         continue;
-                    }
-                    let steps = if delta.round() == 0.0 {
-                        delta.signum() as i32
-                    } else {
-                        delta.round() as i32
                     };
                     emit_message(&ViewerMessage::Input {
                         event_type: InputEventType::Scroll,
@@ -387,7 +417,7 @@ pub mod gtk_ui {
                     state: 0,
                 });
             });
-            picture.add_controller(keys);
+            window.add_controller(keys);
 
             let picture_for_frames = picture.clone();
             let frame_rx = frame_rx.clone();
@@ -429,6 +459,9 @@ pub mod gtk_ui {
                 gtk4::glib::ControlFlow::Continue
             });
             window.present();
+            if fullscreen {
+                window.fullscreen();
+            }
             picture.grab_focus();
             emit_message(&ViewerMessage::Ready);
         });
@@ -463,21 +496,22 @@ pub mod gtk_ui {
         }
     }
 
-    fn maximum_viewer_size() -> (u32, u32) {
+    fn primary_monitor_geometry() -> (u32, u32, i32) {
         let Some(display) = gtk4::gdk::Display::default() else {
-            return (1280, 900);
+            return (1280, 900, 1);
         };
         let monitors = display.monitors();
         let Some(monitor) = monitors
             .item(0)
             .and_then(|item| item.downcast::<gtk4::gdk::Monitor>().ok())
         else {
-            return (1280, 900);
+            return (1280, 900, 1);
         };
         let geometry = monitor.geometry();
         (
             u32::try_from(geometry.width()).unwrap_or(1280).max(1),
             u32::try_from(geometry.height()).unwrap_or(900).max(1),
+            monitor.scale_factor().max(1),
         )
     }
 
@@ -565,7 +599,8 @@ mod tests {
 
     use super::{
         ViewerMessage, ViewerSession, ViewerState, WindowOffer, decoder_pipeline_arguments,
-        fitted_window_size, gtk_application_arguments, normalize_pointer,
+        fitted_window_size, gtk_application_arguments, normalize_pointer, quantize_scroll_steps,
+        source_covers_monitor,
     };
 
     fn offer() -> WindowOffer {
@@ -601,6 +636,17 @@ mod tests {
     }
 
     #[test]
+    fn scroll_steps_ignore_non_finite_and_clamp_smooth_deltas() {
+        assert_eq!(quantize_scroll_steps(0.0), None);
+        assert_eq!(quantize_scroll_steps(f64::NAN), None);
+        assert_eq!(quantize_scroll_steps(f64::INFINITY), None);
+        assert_eq!(quantize_scroll_steps(0.2), Some(1));
+        assert_eq!(quantize_scroll_steps(-0.2), Some(-1));
+        assert_eq!(quantize_scroll_steps(42.7), Some(20));
+        assert_eq!(quantize_scroll_steps(-85.0), Some(-20));
+    }
+
+    #[test]
     fn gtk_arguments_exclude_viewer_options() {
         let arguments = [
             "bridgeway-viewer",
@@ -616,6 +662,14 @@ mod tests {
             gtk_application_arguments(arguments),
             vec!["bridgeway-viewer".to_owned()]
         );
+    }
+
+    #[test]
+    fn viewer_uses_fullscreen_only_when_source_covers_the_monitor() {
+        assert!(source_covers_monitor(1920, 1080, 1920, 1080, 1));
+        assert!(!source_covers_monitor(1920, 1048, 1920, 1080, 1));
+        assert!(source_covers_monitor(3840, 2160, 1920, 1080, 2));
+        assert!(!source_covers_monitor(1920, 1080, 1920, 1080, 2));
     }
 
     #[test]

@@ -507,10 +507,15 @@ impl Mesh {
         button_or_key: u32,
         state_value: u8,
     ) -> Result<(), NetError> {
-        if !valid_input_event(event_type, x_norm, y_norm, button_or_key, state_value) {
+        if !valid_normalized_coords(x_norm, y_norm) {
             return Err(NetError::Cast(
                 "invalid normalized input coordinates".to_string(),
             ));
+        }
+        if !valid_input_event(event_type, x_norm, y_norm, button_or_key, state_value) {
+            return Err(NetError::Cast(format!(
+                "invalid {event_type:?} input parameters (button_or_key={button_or_key}, state={state_value})"
+            )));
         }
         let state = self.state.read().await;
         let key = (device_id.to_string(), session_id.to_string());
@@ -860,6 +865,13 @@ fn valid_cast_offer(session_id: &str, title: &str, width: u32, height: u32, code
         && codec.len() <= 128
 }
 
+fn valid_normalized_coords(x_norm: f32, y_norm: f32) -> bool {
+    x_norm.is_finite()
+        && y_norm.is_finite()
+        && (0.0..=1.0).contains(&x_norm)
+        && (0.0..=1.0).contains(&y_norm)
+}
+
 fn valid_input_event(
     event_type: InputEventType,
     x_norm: f32,
@@ -867,11 +879,7 @@ fn valid_input_event(
     button_or_key: u32,
     state: u8,
 ) -> bool {
-    let normalized = x_norm.is_finite()
-        && y_norm.is_finite()
-        && (0.0..=1.0).contains(&x_norm)
-        && (0.0..=1.0).contains(&y_norm);
-    normalized
+    valid_normalized_coords(x_norm, y_norm)
         && match event_type {
             InputEventType::Motion => button_or_key == 0 && state == 0,
             InputEventType::Button => (1..=0x2ff).contains(&button_or_key) && state <= 1,
@@ -879,7 +887,8 @@ fn valid_input_event(
                 let steps = button_or_key as i32;
                 (-20..=20).contains(&steps) && steps != 0 && state <= 1
             }
-            InputEventType::Key => (1..=0x10ffff).contains(&button_or_key) && state <= 1,
+            // X11/GDK keysyms are 29-bit values (including Unicode 0x0100_0000..=0x0110_ffff and XF86 keys).
+            InputEventType::Key => (1..=0x1fff_ffff).contains(&button_or_key) && state <= 1,
         }
 }
 
@@ -2089,6 +2098,27 @@ mod cast_tests {
             0.5,
             f32::NAN,
             0x61,
+            1
+        ));
+        assert!(valid_input_event(
+            InputEventType::Key,
+            0.5,
+            0.5,
+            0x1008_ff11,
+            1
+        ));
+        assert!(valid_input_event(
+            InputEventType::Key,
+            0.5,
+            0.5,
+            0x0100_00e9,
+            0
+        ));
+        assert!(!valid_input_event(
+            InputEventType::Key,
+            0.5,
+            0.5,
+            0,
             1
         ));
     }
