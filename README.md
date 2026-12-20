@@ -496,8 +496,9 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
 6. **Phase 5** — Universal Control barriers and libei (`reis`) handoff
    (**MVP implemented**: InputCapture barriers + EIS capture, QUIC
    handoff/relay/release, RemoteDesktop injection, persistent edges, D-Bus/CLI
-   status and release). Absolute warp, automatic hand-back, multi-monitor
-   mapping and GNOME Shell edge UI remain.
+   status and release, plus automatic return through a reciprocal edge when
+   configured on both PCs). Absolute cursor mapping, multi-monitor mapping and
+   GNOME Shell edge UI remain; live two-PC portal behavior is still unvalidated.
 
 ## Known limitations
 
@@ -532,9 +533,10 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
   full monitor canvas; resizing the source window during a cast does not
   update the crop/resolution until the cast is restarted.
 - Universal Control is an MVP: it relays relative motion, buttons, scroll and
-  keycodes only, with no absolute cursor warp and no automatic hand-back when
-  the pointer exits a remote screen edge (use `bridgewayctl uc release` or end
-  the source capture). It requires `org.freedesktop.portal.InputCapture` on the
+  keycodes only, with no absolute cursor mapping. Automatic return requires a
+  reciprocal edge assignment on the receiver; otherwise use
+  `bridgewayctl uc release` or end the source capture. Live two-PC portal
+  behavior is still unvalidated. It requires `org.freedesktop.portal.InputCapture` on the
   capturing PC and `org.freedesktop.portal.RemoteDesktop` on the receiver;
   missing portals yield `input control: unavailable`, and a portal permission
   prompt can appear on first use. Edges are assigned explicitly per device and

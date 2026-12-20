@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use tokio::sync::Mutex;
 
 pub const VALID_EDGES: [&str; 5] = ["left", "right", "top", "bottom", "none"];
 const EDGES_FILE: &str = "edges.json";
@@ -88,6 +89,33 @@ pub async fn save_edges(edges: &HashMap<String, String>) -> Result<(), String> {
     save_edges_to(&edges_path(), edges).await
 }
 
+/// Persist a staged edge change before publishing it to the shared map.
+pub async fn update_edge_assignment(
+    shared_edges: &Mutex<HashMap<String, String>>,
+    device_id: &str,
+    edge: &str,
+) -> Result<(), String> {
+    update_edge_assignment_to(&edges_path(), shared_edges, device_id, edge).await
+}
+
+async fn update_edge_assignment_to(
+    path: &Path,
+    shared_edges: &Mutex<HashMap<String, String>>,
+    device_id: &str,
+    edge: &str,
+) -> Result<(), String> {
+    let mut edges = shared_edges.lock().await;
+    let mut updated = edges.clone();
+    if edge == "none" {
+        updated.remove(device_id);
+    } else {
+        updated.insert(device_id.to_string(), edge.to_string());
+    }
+    save_edges_to(path, &updated).await?;
+    *edges = updated;
+    Ok(())
+}
+
 /// Distinct non-`none` edges currently assigned to an online peer, sorted.
 pub fn assigned_edges_for(
     edges: &HashMap<String, String>,
@@ -108,8 +136,9 @@ pub fn assigned_edges_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{assigned_edges_for, load_edges_from, save_edges_to};
+    use super::{assigned_edges_for, load_edges_from, save_edges_to, update_edge_assignment_to};
     use std::collections::{HashMap, HashSet};
+    use tokio::sync::Mutex;
 
     #[test]
     fn collects_distinct_edges_assigned_to_online_peers() {
@@ -152,5 +181,34 @@ mod tests {
         let bad = dir.path().join("bad.json");
         tokio::fs::write(&bad, "{not json").await.unwrap();
         assert!(load_edges_from(&bad).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_edge_persistence_keeps_the_shared_map_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        tokio::fs::write(&blocker, b"blocker").await.unwrap();
+        let path = blocker.join("edges.json");
+        let shared = Mutex::new(HashMap::from([("peer".to_string(), "left".to_string())]));
+
+        assert!(
+            update_edge_assignment_to(&path, &shared, "peer", "right")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            shared.lock().await.get("peer").map(String::as_str),
+            Some("left")
+        );
+
+        assert!(
+            update_edge_assignment_to(&path, &shared, "peer", "none")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            shared.lock().await.get("peer").map(String::as_str),
+            Some("left")
+        );
     }
 }

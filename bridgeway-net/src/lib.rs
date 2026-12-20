@@ -329,6 +329,8 @@ enum InputSessionStatus {
 
 struct InputSession {
     status: InputSessionStatus,
+    connection_id: usize,
+    control_tx: mpsc::Sender<Frame>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,12 +692,12 @@ impl Mesh {
             return Err(NetError::Input("invalid input handoff".to_string()));
         }
         let key = (device_id.to_string(), session_id.clone());
-        let tx = {
+        let (tx, connection_id) = {
             let mut state = self.state.write().await;
-            let tx = state
+            let connection = state
                 .connections
                 .get(device_id)
-                .map(|connection| connection.control_tx.clone())
+                .map(|connection| (connection.control_tx.clone(), connection.conn.stable_id()))
                 .ok_or_else(|| NetError::Input(format!("device {device_id} is not online")))?;
             if state.input_sessions.contains_key(&key) {
                 return Err(NetError::Input(format!(
@@ -711,9 +713,11 @@ impl Mesh {
                 key.clone(),
                 InputSession {
                     status: InputSessionStatus::OutgoingPending,
+                    connection_id: connection.1,
+                    control_tx: connection.0.clone(),
                 },
             );
-            tx
+            connection
         };
         if tx
             .send(Frame::InputHandoff {
@@ -725,7 +729,11 @@ impl Mesh {
             .await
             .is_err()
         {
-            self.state.write().await.input_sessions.remove(&key);
+            remove_input_session_for_connection(
+                &mut self.state.write().await.input_sessions,
+                &key,
+                connection_id,
+            );
             return Err(NetError::Input(format!(
                 "control stream to {device_id} is closed"
             )));
@@ -741,13 +749,8 @@ impl Mesh {
         accepted: bool,
     ) -> Result<(), NetError> {
         let key = (device_id.to_string(), session_id.to_string());
-        let tx = {
+        let (tx, connection_id) = {
             let mut state = self.state.write().await;
-            let tx = state
-                .connections
-                .get(device_id)
-                .map(|connection| connection.control_tx.clone())
-                .ok_or_else(|| NetError::Input(format!("device {device_id} is not online")))?;
             let session = state
                 .input_sessions
                 .get_mut(&key)
@@ -755,12 +758,14 @@ impl Mesh {
                 .ok_or_else(|| {
                     NetError::Input(format!("unknown pending input handoff {session_id}"))
                 })?;
+            let connection_id = session.connection_id;
+            let tx = session.control_tx.clone();
             if accepted {
                 session.status = InputSessionStatus::IncomingActive;
             } else {
                 state.input_sessions.remove(&key);
             }
-            tx
+            (tx, connection_id)
         };
         if tx
             .send(Frame::InputHandoffAck {
@@ -770,7 +775,11 @@ impl Mesh {
             .await
             .is_err()
         {
-            self.state.write().await.input_sessions.remove(&key);
+            remove_input_session_for_connection(
+                &mut self.state.write().await.input_sessions,
+                &key,
+                connection_id,
+            );
             return Err(NetError::Input(format!(
                 "control stream to {device_id} is closed"
             )));
@@ -787,12 +796,9 @@ impl Mesh {
         let key = (device_id.to_string(), session_id.to_string());
         let (tx, known) = {
             let mut state = self.state.write().await;
-            let known = state.input_sessions.remove(&key).is_some();
-            let tx = state
-                .connections
-                .get(device_id)
-                .map(|connection| connection.control_tx.clone());
-            (tx, known)
+            let session = state.input_sessions.remove(&key);
+            let known = session.is_some();
+            (session.map(|session| session.control_tx), known)
         };
         if !known {
             return Err(NetError::Input(format!(
@@ -818,23 +824,15 @@ impl Mesh {
     ) -> Result<(), NetError> {
         let frame = input_relay_frame(session_id, &event)?;
         let key = (device_id.to_string(), session_id.to_string());
-        let tx = {
-            let state = self.state.read().await;
-            if !state
-                .input_sessions
-                .get(&key)
-                .is_some_and(|session| session.status == InputSessionStatus::OutgoingActive)
-            {
-                return Err(NetError::Input(format!(
-                    "input session {session_id} is not active"
-                )));
-            }
-            state
-                .connections
-                .get(device_id)
-                .map(|connection| connection.control_tx.clone())
-                .ok_or_else(|| NetError::Input(format!("device {device_id} is not online")))?
-        };
+        let tx = self
+            .state
+            .read()
+            .await
+            .input_sessions
+            .get(&key)
+            .filter(|session| session.status == InputSessionStatus::OutgoingActive)
+            .map(|session| session.control_tx.clone())
+            .ok_or_else(|| NetError::Input(format!("input session {session_id} is not active")))?;
         tx.send(frame)
             .await
             .map_err(|_| NetError::Input(format!("control stream to {device_id} is closed")))
@@ -1208,6 +1206,7 @@ async fn relay_input_event(
     tx: &mpsc::Sender<MeshEvent>,
     device_id: &str,
     session_id: &str,
+    connection_id: usize,
     event: InputRelayEvent,
 ) {
     let key = (device_id.to_string(), session_id.to_string());
@@ -1216,7 +1215,10 @@ async fn relay_input_event(
         .await
         .input_sessions
         .get(&key)
-        .is_some_and(|session| session.status == InputSessionStatus::IncomingActive);
+        .is_some_and(|session| {
+            session.connection_id == connection_id
+                && session.status == InputSessionStatus::IncomingActive
+        });
     if !active {
         tracing::warn!("ignoring input relay for inactive session {session_id} from {device_id}");
         return;
@@ -1228,6 +1230,39 @@ async fn relay_input_event(
             event,
         }))
         .await;
+}
+
+fn remove_input_session_for_connection(
+    sessions: &mut HashMap<(String, String), InputSession>,
+    key: &(String, String),
+    connection_id: usize,
+) -> bool {
+    if sessions
+        .get(key)
+        .is_some_and(|session| session.connection_id == connection_id)
+    {
+        sessions.remove(key);
+        true
+    } else {
+        false
+    }
+}
+
+fn remove_input_sessions_for_connection(
+    sessions: &mut HashMap<(String, String), InputSession>,
+    device_id: &str,
+    connection_id: usize,
+) -> Vec<String> {
+    let keys: Vec<_> = sessions
+        .iter()
+        .filter(|((peer_id, _), session)| {
+            peer_id == device_id && session.connection_id == connection_id
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| sessions.remove(&key).map(|_| key.1))
+        .collect()
 }
 
 fn valid_cast_offer(session_id: &str, title: &str, width: u32, height: u32, codec: &str) -> bool {
@@ -1519,6 +1554,7 @@ async fn handle_connection(
     state: Arc<RwLock<MeshState>>,
     tx: mpsc::Sender<MeshEvent>,
 ) -> Result<(), NetError> {
+    let connection_id = conn.stable_id();
     let peer_fp = peer_fingerprint(&conn)
         .ok_or_else(|| NetError::Config("peer presented no certificate".to_string()))?;
 
@@ -1965,6 +2001,8 @@ async fn handle_connection(
                             key,
                             InputSession {
                                 status: InputSessionStatus::IncomingPending,
+                                connection_id,
+                                control_tx: control_tx.clone(),
                             },
                         );
                         true
@@ -1995,7 +2033,8 @@ async fn handle_connection(
                 let answer = {
                     let mut state = state.write().await;
                     let pending = state.input_sessions.get(&key).is_some_and(|session| {
-                        session.status == InputSessionStatus::OutgoingPending
+                        session.connection_id == connection_id
+                            && session.status == InputSessionStatus::OutgoingPending
                     });
                     if !pending {
                         None
@@ -2009,7 +2048,11 @@ async fn handle_connection(
                             accepted: true,
                         })
                     } else {
-                        state.input_sessions.remove(&key);
+                        remove_input_session_for_connection(
+                            &mut state.input_sessions,
+                            &key,
+                            connection_id,
+                        );
                         Some(IncomingInputHandoffAnswer {
                             from_device: device_id.clone(),
                             session_id,
@@ -2023,7 +2066,11 @@ async fn handle_connection(
             }
             Ok(Frame::InputRelease { session_id }) => {
                 let key = (device_id.clone(), session_id.clone());
-                if state.write().await.input_sessions.remove(&key).is_some() {
+                if remove_input_session_for_connection(
+                    &mut state.write().await.input_sessions,
+                    &key,
+                    connection_id,
+                ) {
                     let _ = tx
                         .send(MeshEvent::InputReleased(IncomingInputRelease {
                             from_device: device_id.clone(),
@@ -2042,6 +2089,7 @@ async fn handle_connection(
                     &tx,
                     &device_id,
                     &session_id,
+                    connection_id,
                     InputRelayEvent::Motion { dx, dy },
                 )
                 .await;
@@ -2060,6 +2108,7 @@ async fn handle_connection(
                     &tx,
                     &device_id,
                     &session_id,
+                    connection_id,
                     InputRelayEvent::Button { button, pressed },
                 )
                 .await;
@@ -2078,6 +2127,7 @@ async fn handle_connection(
                     &tx,
                     &device_id,
                     &session_id,
+                    connection_id,
                     InputRelayEvent::Axis { axis, steps },
                 )
                 .await;
@@ -2096,6 +2146,7 @@ async fn handle_connection(
                     &tx,
                     &device_id,
                     &session_id,
+                    connection_id,
                     InputRelayEvent::Key { keycode, pressed },
                 )
                 .await;
@@ -2155,9 +2206,13 @@ async fn handle_connection(
             .connections
             .get(&device_id)
             .map(|connection| connection.conn.stable_id())
-            == Some(conn.stable_id());
+            == Some(connection_id);
         let mut stopped_casts = Vec::new();
-        let mut stopped_inputs = Vec::new();
+        let stopped_inputs = remove_input_sessions_for_connection(
+            &mut state.input_sessions,
+            &device_id,
+            connection_id,
+        );
         if same_connection {
             state.connections.remove(&device_id);
             state.connected.remove(&device_id);
@@ -2171,17 +2226,6 @@ async fn handle_connection(
                 if let Some(session) = state.cast_sessions.remove(&key) {
                     session.cancel();
                     stopped_casts.push(key.1);
-                }
-            }
-            let input_keys: Vec<_> = state
-                .input_sessions
-                .keys()
-                .filter(|(peer_id, _)| peer_id == &device_id)
-                .cloned()
-                .collect();
-            for key in input_keys {
-                if state.input_sessions.remove(&key).is_some() {
-                    stopped_inputs.push(key.1);
                 }
             }
             state.remote_edges.remove(&device_id);
@@ -2670,9 +2714,11 @@ impl ClientCertVerifier for AcceptAnyClientCert {
 #[cfg(test)]
 mod cast_tests {
     use super::{
-        InputRelayEvent, input_relay_frame, valid_cast_offer, valid_edge, valid_input_event,
+        InputRelayEvent, InputSession, InputSessionStatus, input_relay_frame,
+        remove_input_sessions_for_connection, valid_cast_offer, valid_edge, valid_input_event,
     };
     use bridgeway_proto::{Frame, InputEventType, PointerAxis};
+    use std::collections::HashMap;
 
     #[test]
     fn validates_cast_metadata_and_normalized_input() {
@@ -2816,5 +2862,41 @@ mod cast_tests {
             .is_err()
         );
         assert!(input_relay_frame("", &InputRelayEvent::Motion { dx: 1.0, dy: 1.0 }).is_err());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_peer_connection_only_cleans_its_input_sessions() {
+        let (old_tx, _old_rx) = tokio::sync::mpsc::channel::<Frame>(1);
+        let (new_tx, _new_rx) = tokio::sync::mpsc::channel::<Frame>(1);
+        let mut sessions = HashMap::from([
+            (
+                ("peer".to_string(), "old-session".to_string()),
+                InputSession {
+                    status: InputSessionStatus::IncomingActive,
+                    connection_id: 1,
+                    control_tx: old_tx,
+                },
+            ),
+            (
+                ("peer".to_string(), "new-session".to_string()),
+                InputSession {
+                    status: InputSessionStatus::IncomingPending,
+                    connection_id: 2,
+                    control_tx: new_tx,
+                },
+            ),
+        ]);
+
+        assert_eq!(
+            remove_input_sessions_for_connection(&mut sessions, "peer", 1),
+            vec!["old-session"]
+        );
+        assert!(!sessions.contains_key(&("peer".to_string(), "old-session".to_string())));
+        assert_eq!(
+            sessions
+                .get(&("peer".to_string(), "new-session".to_string()))
+                .map(|session| session.connection_id),
+            Some(2)
+        );
     }
 }

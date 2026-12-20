@@ -5,9 +5,11 @@
 //! and injected on the peer through its RemoteDesktop portal.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bridgeway_media::{
     CaptureInput, CaptureSignal, InputCaptureSource, MediaError, RemoteInputSession,
@@ -29,6 +31,8 @@ const KEY_RIGHT_ALT: u32 = 100;
 const KEY_LEFT_ARROW: u32 = 105;
 const KEY_LEFT_META: u32 = 125;
 const KEY_RIGHT_META: u32 = 126;
+const HANDOFF_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn new_session_id() -> String {
     let now = SystemTime::now()
@@ -58,6 +62,10 @@ enum UcCommand {
         session_id: String,
         reply: oneshot::Sender<bool>,
     },
+    HandoffTimeout {
+        session_id: String,
+        phase: HandoffTimeoutPhase,
+    },
     Mesh(UcMeshEvent),
     SourceStarted {
         generation: u64,
@@ -72,6 +80,12 @@ enum UcCommand {
         generation: u64,
     },
     InjectorStarted(Result<RemoteInputSession, MediaError>),
+}
+
+#[derive(Clone, Copy)]
+enum HandoffTimeoutPhase {
+    Acceptance,
+    FirstInput,
 }
 
 enum SourceCommand {
@@ -133,6 +147,7 @@ struct OutgoingSession {
     /// inside the local screen edge).
     release_cursor: Option<(f64, f64)>,
     accepted: bool,
+    first_input_seen: bool,
 }
 
 struct IncomingSession {
@@ -256,6 +271,9 @@ impl Coordinator {
                 UcCommand::Release { session_id, reply } => {
                     let released = self.release_session(&session_id).await;
                     let _ = reply.send(released);
+                }
+                UcCommand::HandoffTimeout { session_id, phase } => {
+                    self.handle_handoff_timeout(&session_id, phase).await;
                 }
                 UcCommand::Mesh(event) => self.handle_mesh_event(event).await,
                 UcCommand::SourceStarted {
@@ -495,9 +513,9 @@ impl Coordinator {
                     .await;
                     return;
                 };
-                if self.outgoing.is_some() {
+                if self.outgoing.is_some() || self.pending_incoming.is_some() {
                     tracing::warn!(
-                        "Universal Control: ignoring capture activation on {edge} while a handoff is already active"
+                        "Universal Control: ignoring capture activation on {edge} while another handoff is active or pending"
                     );
                     self.release_source(
                         activation_id,
@@ -583,12 +601,23 @@ impl Coordinator {
                             "Universal Control: captured {edge} edge; offered handoff {session_id} to {peer}"
                         );
                         self.outgoing = Some(OutgoingSession {
-                            session_id,
+                            session_id: session_id.clone(),
                             peer_id: peer,
                             edge,
                             activation_id,
                             release_cursor,
                             accepted: false,
+                            first_input_seen: false,
+                        });
+                        let commands_tx = self.commands_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(HANDOFF_ACCEPT_TIMEOUT).await;
+                            let _ = commands_tx
+                                .send(UcCommand::HandoffTimeout {
+                                    session_id,
+                                    phase: HandoffTimeoutPhase::Acceptance,
+                                })
+                                .await;
                         });
                         self.sync_status().await;
                     }
@@ -620,6 +649,11 @@ impl Coordinator {
                     }
                 }
             }
+            CaptureSignal::DimensionsChanged { width, height } => {
+                self.source_dims = (width, height);
+                tracing::info!("Universal Control screen geometry updated to {width}x{height}");
+            }
+            CaptureSignal::Disabled => self.handle_source_disabled().await,
             CaptureSignal::Input(input) => self.relay_captured_input(input).await,
             CaptureSignal::Disconnected => self.handle_source_disconnected().await,
         }
@@ -654,11 +688,17 @@ impl Coordinator {
         let Some(event) = capture_input_to_relay(input) else {
             return;
         };
-        if let Err(err) = self
-            .mesh
-            .send_input_relay(&peer_id, &session_id, event)
-            .await
-        {
+        let relay_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.mesh.send_input_relay(&peer_id, &session_id, event),
+        )
+        .await;
+        let relay_error = match relay_result {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(_) => Some("timed out sending input over the mesh".to_string()),
+        };
+        if let Some(err) = relay_error {
             tracing::warn!(
                 "Universal Control: failed to relay input to {peer_id} for {session_id}: {err}"
             );
@@ -671,6 +711,8 @@ impl Coordinator {
                     .await;
                 self.sync_status().await;
             }
+        } else if let Some(outgoing) = self.outgoing.as_mut() {
+            outgoing.first_input_seen = true;
         }
     }
 
@@ -684,6 +726,22 @@ impl Coordinator {
         self.source = None;
         self.source_starting = false;
         self.source_unavailable = Some("input capture disconnected".to_string());
+        self.generation = self.generation.wrapping_add(1);
+        self.sync_status().await;
+    }
+
+    async fn handle_source_disabled(&mut self) {
+        if let Some(outgoing) = self.outgoing.take() {
+            let _ = self
+                .mesh
+                .send_input_release(&outgoing.peer_id, &outgoing.session_id)
+                .await;
+        }
+        self.source_starting = false;
+        self.source_unavailable = Some(
+            "InputCapture capture is suspended by the portal; reassign an edge to restart it"
+                .to_string(),
+        );
         self.generation = self.generation.wrapping_add(1);
         self.sync_status().await;
     }
@@ -810,6 +868,28 @@ impl Coordinator {
         self.sync_status().await;
     }
 
+    async fn handle_handoff_timeout(&mut self, session_id: &str, phase: HandoffTimeoutPhase) {
+        if !handoff_timeout_expired(self.outgoing.as_ref(), session_id, phase) {
+            return;
+        }
+        let outgoing = self.outgoing.take().expect("expired handoff was checked");
+        let reason = match phase {
+            HandoffTimeoutPhase::Acceptance => "peer did not accept the handoff",
+            HandoffTimeoutPhase::FirstInput => "no input reached the peer after acceptance",
+        };
+        tracing::warn!(
+            "Universal Control: {reason} within the timeout; releasing local capture for {}",
+            outgoing.session_id
+        );
+        let _ = self
+            .mesh
+            .send_input_release(&outgoing.peer_id, &outgoing.session_id)
+            .await;
+        self.release_source(outgoing.activation_id, outgoing.release_cursor)
+            .await;
+        self.sync_status().await;
+    }
+
     async fn handle_handoff_answer(&mut self, answer: IncomingInputHandoffAnswer) {
         let matches = self.outgoing.as_ref().is_some_and(|outgoing| {
             outgoing.peer_id == answer.from_device && outgoing.session_id == answer.session_id
@@ -818,14 +898,30 @@ impl Coordinator {
             return;
         }
         if answer.accepted {
-            if let Some(outgoing) = self.outgoing.as_mut() {
+            let needs_first_input_timeout = if let Some(outgoing) = self.outgoing.as_mut() {
                 outgoing.accepted = true;
-            }
+                !outgoing.first_input_seen
+            } else {
+                false
+            };
             tracing::info!(
                 "Universal Control: peer {} accepted handoff {}",
                 answer.from_device,
                 answer.session_id
             );
+            if needs_first_input_timeout {
+                let commands_tx = self.commands_tx.clone();
+                let session_id = answer.session_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(FIRST_INPUT_TIMEOUT).await;
+                    let _ = commands_tx
+                        .send(UcCommand::HandoffTimeout {
+                            session_id,
+                            phase: HandoffTimeoutPhase::FirstInput,
+                        })
+                        .await;
+                });
+            }
             self.sync_status().await;
         } else if let Some(outgoing) = self.outgoing.take() {
             tracing::info!(
@@ -1027,40 +1123,34 @@ fn spawn_source(
     tokio::spawn(async move {
         let mut source = source;
         let mut stop_reply = None;
-        loop {
+        'worker: loop {
             tokio::select! {
                 command = command_rx.recv() => {
-                    match command {
-                        Some(SourceCommand::Release { activation_id, cursor_position, reply }) => {
-                            let result = source.release(activation_id, cursor_position).await;
-                            if let Err(err) = &result {
-                                tracing::warn!("Universal Control: portal release failed: {err}");
-                            }
-                            let _ = reply.send(result);
-                        }
-                        Some(SourceCommand::Stop { reply }) => {
-                            stop_reply = Some(reply);
-                            break;
-                        }
-                        None => break,
+                    if handle_source_command(&source, command, &mut stop_reply).await {
+                        break 'worker;
                     }
                 }
                 signal = source.next_signal() => {
-                    match signal {
-                        Some(signal) => {
-                            if commands_tx
-                                .send(UcCommand::SourceSignal { generation, signal })
-                                .await
-                                .is_err()
-                            {
+                    let disconnected = signal.is_none();
+                    let message = match signal {
+                        Some(signal) => UcCommand::SourceSignal { generation, signal },
+                        None => UcCommand::SourceDisconnected { generation },
+                    };
+                    let send = commands_tx.send(message);
+                    tokio::pin!(send);
+                    loop {
+                        match next_source_forward_action(&mut command_rx, send.as_mut()).await {
+                            SourceForwardAction::Command(command) => {
+                                if handle_source_command(&source, command, &mut stop_reply).await {
+                                    break 'worker;
+                                }
+                            }
+                            SourceForwardAction::Forwarded(sent) => {
+                                if !sent || disconnected {
+                                    break 'worker;
+                                }
                                 break;
                             }
-                        }
-                        None => {
-                            let _ = commands_tx
-                                .send(UcCommand::SourceDisconnected { generation })
-                                .await;
-                            break;
                         }
                     }
                 }
@@ -1073,6 +1163,51 @@ fn spawn_source(
     });
     SourceHandle {
         commands: command_tx,
+    }
+}
+
+enum SourceForwardAction {
+    Command(Option<SourceCommand>),
+    Forwarded(bool),
+}
+
+async fn next_source_forward_action<F>(
+    commands: &mut mpsc::Receiver<SourceCommand>,
+    mut send: Pin<&mut F>,
+) -> SourceForwardAction
+where
+    F: Future<Output = Result<(), mpsc::error::SendError<UcCommand>>>,
+{
+    tokio::select! {
+        biased;
+        command = commands.recv() => SourceForwardAction::Command(command),
+        result = &mut send => SourceForwardAction::Forwarded(result.is_ok()),
+    }
+}
+
+async fn handle_source_command(
+    source: &InputCaptureSource,
+    command: Option<SourceCommand>,
+    stop_reply: &mut Option<oneshot::Sender<()>>,
+) -> bool {
+    match command {
+        Some(SourceCommand::Release {
+            activation_id,
+            cursor_position,
+            reply,
+        }) => {
+            let result = source.release(activation_id, cursor_position).await;
+            if let Err(err) = &result {
+                tracing::warn!("Universal Control: portal release failed: {err}");
+            }
+            let _ = reply.send(result);
+            false
+        }
+        Some(SourceCommand::Stop { reply }) => {
+            *stop_reply = Some(reply);
+            true
+        }
+        None => true,
     }
 }
 
@@ -1127,6 +1262,20 @@ fn is_local_release_shortcut(input: &CaptureInput, pressed_keys: &mut HashSet<u3
         && (pressed_keys.contains(&KEY_LEFT_ALT) || pressed_keys.contains(&KEY_RIGHT_ALT))
 }
 
+fn handoff_timeout_expired(
+    outgoing: Option<&OutgoingSession>,
+    session_id: &str,
+    phase: HandoffTimeoutPhase,
+) -> bool {
+    outgoing.is_some_and(|outgoing| {
+        outgoing.session_id == session_id
+            && match phase {
+                HandoffTimeoutPhase::Acceptance => !outgoing.accepted,
+                HandoffTimeoutPhase::FirstInput => outgoing.accepted && !outgoing.first_input_seen,
+            }
+    })
+}
+
 fn is_return_edge(
     incoming_peer_id: Option<&str>,
     edges: &HashMap<String, String>,
@@ -1157,11 +1306,14 @@ fn release_cursor_position(
 #[cfg(test)]
 mod tests {
     use super::{
-        capture_input_to_relay, is_local_release_shortcut, is_return_edge, release_cursor_position,
+        HandoffTimeoutPhase, OutgoingSession, SourceCommand, SourceForwardAction, UcCommand,
+        capture_input_to_relay, handoff_timeout_expired, is_local_release_shortcut, is_return_edge,
+        next_source_forward_action, release_cursor_position,
     };
-    use bridgeway_media::CaptureInput;
+    use bridgeway_media::{CaptureInput, CaptureSignal};
     use bridgeway_net::InputRelayEvent;
     use bridgeway_proto::PointerAxis;
+    use tokio::sync::{mpsc, oneshot};
 
     #[test]
     fn maps_capture_input_to_relay_events() {
@@ -1289,5 +1441,150 @@ mod tests {
         assert!(!is_return_edge(Some("pc-c"), &edges, "left"));
         assert!(!is_return_edge(Some("pc-a"), &edges, "right"));
         assert!(!is_return_edge(None, &edges, "left"));
+    }
+
+    #[test]
+    fn handoff_timeouts_only_release_the_matching_stalled_phase() {
+        let mut outgoing = OutgoingSession {
+            session_id: "session-1".to_string(),
+            peer_id: "peer-1".to_string(),
+            edge: "right".to_string(),
+            activation_id: Some(1),
+            release_cursor: Some((99.0, 50.0)),
+            accepted: false,
+            first_input_seen: false,
+        };
+
+        assert!(handoff_timeout_expired(
+            Some(&outgoing),
+            "session-1",
+            HandoffTimeoutPhase::Acceptance
+        ));
+        assert!(!handoff_timeout_expired(
+            Some(&outgoing),
+            "session-1",
+            HandoffTimeoutPhase::FirstInput
+        ));
+        assert!(!handoff_timeout_expired(
+            Some(&outgoing),
+            "stale-session",
+            HandoffTimeoutPhase::Acceptance
+        ));
+
+        outgoing.accepted = true;
+        assert!(!handoff_timeout_expired(
+            Some(&outgoing),
+            "session-1",
+            HandoffTimeoutPhase::Acceptance
+        ));
+        assert!(handoff_timeout_expired(
+            Some(&outgoing),
+            "session-1",
+            HandoffTimeoutPhase::FirstInput
+        ));
+
+        outgoing.first_input_seen = true;
+        assert!(!handoff_timeout_expired(
+            Some(&outgoing),
+            "session-1",
+            HandoffTimeoutPhase::FirstInput
+        ));
+    }
+
+    #[tokio::test]
+    async fn blocked_source_signal_forwarding_services_release_and_stop_in_order() {
+        let (commands_tx, mut commands_rx) = mpsc::channel(1);
+        assert!(commands_tx.try_send(UcCommand::PeersChanged).is_ok());
+        let (release_reply, release_result) = oneshot::channel();
+        let (source_commands_tx, mut source_commands_rx) = mpsc::channel(1);
+        assert!(
+            source_commands_tx
+                .send(SourceCommand::Release {
+                    activation_id: Some(1),
+                    cursor_position: Some((20.0, 30.0)),
+                    reply: release_reply,
+                })
+                .await
+                .is_ok()
+        );
+
+        let button_press = CaptureSignal::Input(CaptureInput::Button {
+            button: 1,
+            pressed: true,
+        });
+        let send = commands_tx.send(UcCommand::SourceSignal {
+            generation: 1,
+            signal: button_press.clone(),
+        });
+        tokio::pin!(send);
+        match next_source_forward_action(&mut source_commands_rx, send.as_mut()).await {
+            SourceForwardAction::Command(Some(SourceCommand::Release { reply, .. })) => {
+                let _ = reply.send(Ok(()));
+            }
+            _ => panic!("release was not serviceable during blocked signal forwarding"),
+        }
+        assert!(release_result.await.unwrap().is_ok());
+        assert!(matches!(
+            commands_rx.recv().await,
+            Some(UcCommand::PeersChanged)
+        ));
+        assert!(matches!(
+            next_source_forward_action(&mut source_commands_rx, send.as_mut()).await,
+            SourceForwardAction::Forwarded(true)
+        ));
+        assert!(matches!(
+            commands_rx.recv().await,
+            Some(UcCommand::SourceSignal {
+                signal: CaptureSignal::Input(CaptureInput::Button { pressed: true, .. }),
+                ..
+            })
+        ));
+
+        for signal in [
+            CaptureSignal::Input(CaptureInput::Button {
+                button: 1,
+                pressed: false,
+            }),
+            CaptureSignal::Input(CaptureInput::Key {
+                keycode: 30,
+                pressed: true,
+            }),
+            CaptureSignal::Input(CaptureInput::Key {
+                keycode: 30,
+                pressed: false,
+            }),
+        ] {
+            let send = commands_tx.send(UcCommand::SourceSignal {
+                generation: 1,
+                signal: signal.clone(),
+            });
+            tokio::pin!(send);
+            assert!(matches!(
+                next_source_forward_action(&mut source_commands_rx, send.as_mut()).await,
+                SourceForwardAction::Forwarded(true)
+            ));
+            assert!(matches!(
+                commands_rx.recv().await,
+                Some(UcCommand::SourceSignal { signal: forwarded, .. }) if forwarded == signal
+            ));
+        }
+
+        assert!(commands_tx.try_send(UcCommand::PeersChanged).is_ok());
+        let (stop_reply, stopped) = oneshot::channel();
+        assert!(
+            source_commands_tx
+                .send(SourceCommand::Stop { reply: stop_reply })
+                .await
+                .is_ok()
+        );
+        let send = commands_tx.send(UcCommand::SourceDisconnected { generation: 1 });
+        tokio::pin!(send);
+        match next_source_forward_action(&mut source_commands_rx, send.as_mut()).await {
+            SourceForwardAction::Command(Some(SourceCommand::Stop { reply })) => {
+                let _ = reply.send(());
+            }
+            _ => panic!("stop was not serviceable during blocked disconnect forwarding"),
+        }
+        assert!(stopped.await.is_ok());
     }
 }

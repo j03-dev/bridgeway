@@ -1,10 +1,12 @@
 //! Portal-backed display capture and low-latency H.264 encoding.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -518,6 +520,11 @@ pub enum CaptureSignal {
     Deactivated {
         activation_id: Option<u32>,
     },
+    DimensionsChanged {
+        width: u32,
+        height: u32,
+    },
+    Disabled,
     Input(CaptureInput),
     Disconnected,
 }
@@ -660,6 +667,252 @@ impl InputCaptureSource {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScreenRegion {
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+}
+
+impl ScreenRegion {
+    fn right(self) -> i64 {
+        self.x + self.width
+    }
+
+    fn bottom(self) -> i64 {
+        self.y + self.height
+    }
+}
+
+struct BarrierSegment {
+    edge: String,
+    line: i64,
+    start: i64,
+    end: i64,
+}
+
+struct BarrierConfiguration {
+    barrier_edges: HashMap<u32, String>,
+    width: u32,
+    height: u32,
+}
+
+async fn configure_pointer_barriers(
+    capture: &InputCapture,
+    session: &Arc<ashpd::desktop::Session<InputCapture>>,
+    edges: &[String],
+) -> Result<BarrierConfiguration, MediaError> {
+    let zones = capture
+        .zones(session, Default::default())
+        .await
+        .map_err(|err| MediaError::InputUnavailable(err.to_string()))?
+        .response()
+        .map_err(|err| MediaError::InputUnavailable(err.to_string()))?;
+    if zones.regions().is_empty() {
+        return Err(MediaError::InputUnavailable(
+            "InputCapture portal reported no screen regions".to_string(),
+        ));
+    }
+    let regions: Vec<ScreenRegion> = zones
+        .regions()
+        .iter()
+        .map(|region| {
+            let width = i64::from(i32::try_from(region.width()).map_err(|_| {
+                MediaError::InputUnavailable("invalid screen region width".to_string())
+            })?);
+            let height = i64::from(i32::try_from(region.height()).map_err(|_| {
+                MediaError::InputUnavailable("invalid screen region height".to_string())
+            })?);
+            if width <= 0 || height <= 0 {
+                return Err(MediaError::InputUnavailable(
+                    "empty InputCapture screen region".to_string(),
+                ));
+            }
+            Ok(ScreenRegion {
+                x: i64::from(region.x_offset()),
+                y: i64::from(region.y_offset()),
+                width,
+                height,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut barriers = Vec::new();
+    let mut barrier_edges = HashMap::new();
+    let mut next_id: u32 = 1;
+    for edge in edges {
+        for segment in exposed_barrier_segments(edge, &regions)? {
+            let position = barrier_position(&segment)?;
+            let Some(barrier_id) = BarrierID::new(next_id) else {
+                return Err(MediaError::InputUnavailable(
+                    "exhausted barrier ids".to_string(),
+                ));
+            };
+            barriers.push(Barrier::new(barrier_id, position));
+            barrier_edges.insert(next_id, edge.clone());
+            let Some(following_id) = next_id.checked_add(1) else {
+                return Err(MediaError::InputUnavailable(
+                    "exhausted barrier ids".to_string(),
+                ));
+            };
+            next_id = following_id;
+        }
+    }
+    if barriers.is_empty() {
+        return Err(MediaError::InputUnavailable(
+            "InputCapture portal reported no exposed screen edges".to_string(),
+        ));
+    }
+    let response = capture
+        .set_pointer_barriers(session, &barriers, zones.zone_set(), Default::default())
+        .await
+        .map_err(|err| MediaError::InputUnavailable(err.to_string()))?
+        .response()
+        .map_err(|err| MediaError::InputUnavailable(err.to_string()))?;
+    if !response.failed_barriers().is_empty() {
+        return Err(MediaError::InputUnavailable(format!(
+            "portal rejected pointer barriers {:?}",
+            response.failed_barriers()
+        )));
+    }
+    let (width, height) = screen_dimensions(&regions);
+    Ok(BarrierConfiguration {
+        barrier_edges,
+        width,
+        height,
+    })
+}
+
+fn exposed_barrier_segments(
+    edge: &str,
+    regions: &[ScreenRegion],
+) -> Result<Vec<BarrierSegment>, MediaError> {
+    let mut by_line: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+    for (index, region) in regions.iter().enumerate() {
+        let (line, start, end) = match edge {
+            "left" => (region.x, region.y, region.bottom()),
+            "right" => (region.right(), region.y, region.bottom()),
+            "top" => (region.y, region.x, region.right()),
+            "bottom" => (region.bottom(), region.x, region.right()),
+            _ => {
+                return Err(MediaError::InputUnavailable(format!(
+                    "invalid Universal Control edge {edge:?}"
+                )));
+            }
+        };
+        let mut blocked = Vec::new();
+        for (other_index, other) in regions.iter().enumerate() {
+            if index == other_index {
+                continue;
+            }
+            let (covers_outside, other_start, other_end) = match edge {
+                "left" => (
+                    other.x < line && other.right() >= line,
+                    other.y,
+                    other.bottom(),
+                ),
+                "right" => (
+                    other.x <= line && other.right() > line,
+                    other.y,
+                    other.bottom(),
+                ),
+                "top" => (
+                    other.y < line && other.bottom() >= line,
+                    other.x,
+                    other.right(),
+                ),
+                "bottom" => (
+                    other.y <= line && other.bottom() > line,
+                    other.x,
+                    other.right(),
+                ),
+                _ => unreachable!(),
+            };
+            if covers_outside {
+                let blocked_start = start.max(other_start);
+                let blocked_end = end.min(other_end);
+                if blocked_start < blocked_end {
+                    blocked.push((blocked_start, blocked_end));
+                }
+            }
+        }
+        let mut exposed_start = start;
+        for (blocked_start, blocked_end) in merge_intervals(blocked) {
+            if blocked_start > exposed_start {
+                by_line
+                    .entry(line)
+                    .or_default()
+                    .push((exposed_start, blocked_start));
+            }
+            exposed_start = exposed_start.max(blocked_end);
+            if exposed_start >= end {
+                break;
+            }
+        }
+        if exposed_start < end {
+            by_line.entry(line).or_default().push((exposed_start, end));
+        }
+    }
+
+    let mut segments = Vec::new();
+    for (line, intervals) in by_line {
+        for (start, end) in merge_intervals(intervals) {
+            if start < end {
+                segments.push(BarrierSegment {
+                    edge: edge.to_string(),
+                    line,
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+    Ok(segments)
+}
+
+fn merge_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some((_, current_end)) = merged.last_mut() {
+            if start <= *current_end {
+                *current_end = (*current_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn screen_dimensions(regions: &[ScreenRegion]) -> (u32, u32) {
+    let Some(min_x) = regions.iter().map(|region| region.x).min() else {
+        return (1, 1);
+    };
+    let Some(min_y) = regions.iter().map(|region| region.y).min() else {
+        return (1, 1);
+    };
+    let width = regions
+        .iter()
+        .map(|region| region.right())
+        .max()
+        .unwrap_or(min_x)
+        .saturating_sub(min_x)
+        .max(1);
+    let height = regions
+        .iter()
+        .map(|region| region.bottom())
+        .max()
+        .unwrap_or(min_y)
+        .saturating_sub(min_y)
+        .max(1);
+    (
+        u32::try_from(width).unwrap_or(u32::MAX),
+        u32::try_from(height).unwrap_or(u32::MAX),
+    )
+}
+
 async fn prepare_input_capture(edges: &[String]) -> Result<PreparedCapture, MediaError> {
     let capture = InputCapture::new()
         .await
@@ -680,84 +933,13 @@ async fn prepare_input_capture(edges: &[String]) -> Result<PreparedCapture, Medi
     }
     let session = Arc::new(session);
 
-    let zones = match capture.zones(&session, Default::default()).await {
-        Ok(request) => request
-            .response()
-            .map_err(|err| MediaError::InputUnavailable(err.to_string())),
-        Err(err) => Err(MediaError::InputUnavailable(err.to_string())),
-    };
-    let zones = match zones {
-        Ok(zones) => zones,
+    let barrier_config = match configure_pointer_barriers(&capture, &session, edges).await {
+        Ok(config) => config,
         Err(err) => {
             let _ = session.close().await;
             return Err(err);
         }
     };
-    if zones.regions().is_empty() {
-        let _ = session.close().await;
-        return Err(MediaError::InputUnavailable(
-            "InputCapture portal reported no screen regions".to_string(),
-        ));
-    }
-
-    let mut barriers = Vec::new();
-    let mut barrier_edges = HashMap::new();
-    let mut next_id: u32 = 1;
-    let mut width: u32 = 0;
-    let mut height: u32 = 0;
-    for edge in edges {
-        for region in zones.regions() {
-            let position = match barrier_position(edge, *region) {
-                Ok(position) => position,
-                Err(err) => {
-                    let _ = session.close().await;
-                    return Err(err);
-                }
-            };
-            let Some(barrier_id) = BarrierID::new(next_id) else {
-                let _ = session.close().await;
-                return Err(MediaError::InputUnavailable(
-                    "exhausted barrier ids".to_string(),
-                ));
-            };
-            barriers.push(Barrier::new(barrier_id, position));
-            barrier_edges.insert(next_id, edge.clone());
-            let Some(following_id) = next_id.checked_add(1) else {
-                let _ = session.close().await;
-                return Err(MediaError::InputUnavailable(
-                    "exhausted barrier ids".to_string(),
-                ));
-            };
-            next_id = following_id;
-            let right = (i64::from(region.x_offset()) + i64::from(region.width())).max(0);
-            let bottom = (i64::from(region.y_offset()) + i64::from(region.height())).max(0);
-            width = width.max(u32::try_from(right).unwrap_or(u32::MAX));
-            height = height.max(u32::try_from(bottom).unwrap_or(u32::MAX));
-        }
-    }
-    let barriers_response = match capture
-        .set_pointer_barriers(&session, &barriers, zones.zone_set(), Default::default())
-        .await
-    {
-        Ok(request) => request
-            .response()
-            .map_err(|err| MediaError::InputUnavailable(err.to_string())),
-        Err(err) => Err(MediaError::InputUnavailable(err.to_string())),
-    };
-    let barriers_response = match barriers_response {
-        Ok(response) => response,
-        Err(err) => {
-            let _ = session.close().await;
-            return Err(err);
-        }
-    };
-    if !barriers_response.failed_barriers().is_empty() {
-        let failed = barriers_response.failed_barriers().to_vec();
-        let _ = session.close().await;
-        return Err(MediaError::InputUnavailable(format!(
-            "portal rejected pointer barriers {failed:?}"
-        )));
-    }
 
     let fd: OwnedFd = match capture.connect_to_eis(&session, Default::default()).await {
         Ok(fd) => fd,
@@ -802,10 +984,10 @@ async fn prepare_input_capture(edges: &[String]) -> Result<PreparedCapture, Medi
         context,
         _connection: connection,
         events,
-        barrier_edges,
+        barrier_edges: barrier_config.barrier_edges,
         only_edge,
-        width: width.max(1),
-        height: height.max(1),
+        width: barrier_config.width,
+        height: barrier_config.height,
     })
 }
 
@@ -838,6 +1020,22 @@ async fn run_input_capture(
             return;
         }
     };
+    let mut disabled = match prepared.capture.receive_disabled().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = setup.send(Err(MediaError::InputUnavailable(err.to_string())));
+            let _ = prepared.session.close().await;
+            return;
+        }
+    };
+    let mut zones_changed = match prepared.capture.receive_zones_changed().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = setup.send(Err(MediaError::InputUnavailable(err.to_string())));
+            let _ = prepared.session.close().await;
+            return;
+        }
+    };
     if let Err(err) = prepared
         .capture
         .enable(&prepared.session, Default::default())
@@ -857,11 +1055,22 @@ async fn run_input_capture(
     }
 
     let mut scroll_acc = (0.0f32, 0.0f32);
+    let mut discrete_scroll_acc = (0i64, 0i64);
+    let mut capture_enabled = true;
     let mut pending: VecDeque<CaptureSignal> = VecDeque::new();
     let mut stop_reply: Option<tokio::sync::oneshot::Sender<()>> = None;
     'events: loop {
         if let Some(signal) = pending.pop_front() {
-            if signals.send(signal).await.is_err() {
+            if !send_capture_signal(
+                &signals,
+                &mut commands,
+                &prepared.capture,
+                &prepared.session,
+                &mut stop_reply,
+                signal,
+            )
+            .await
+            {
                 break 'events;
             }
             continue;
@@ -869,32 +1078,32 @@ async fn run_input_capture(
         tokio::select! {
             biased;
             command = commands.recv() => {
-                match command {
-                    Some(CaptureCommand::Release { activation_id, cursor_position, reply }) => {
-                        let result = prepared
-                            .capture
-                            .release(
-                                &prepared.session,
-                                ReleaseOptions::default()
-                                    .set_activation_id(activation_id)
-                                    .set_cursor_position(cursor_position),
-                            )
-                            .await
-                            .map_err(|err| MediaError::InputUnavailable(err.to_string()));
-                        let _ = reply.send(result);
-                    }
-                    Some(CaptureCommand::Stop { reply }) => {
-                        stop_reply = Some(reply);
-                        break 'events;
-                    }
-                    None => break 'events,
+                if handle_capture_command(
+                    command,
+                    &prepared.capture,
+                    &prepared.session,
+                    &mut stop_reply,
+                )
+                .await
+                {
+                    break 'events;
                 }
             }
             activated_signal = activated.next() => {
                 let Some(activated_signal) = activated_signal else {
-                    let _ = signals.send(CaptureSignal::Disconnected).await;
+                    let _ = send_capture_signal(
+                        &signals,
+                        &mut commands,
+                        &prepared.capture,
+                        &prepared.session,
+                        &mut stop_reply,
+                        CaptureSignal::Disconnected,
+                    ).await;
                     break 'events;
                 };
+                if !capture_enabled {
+                    continue;
+                }
                 let barrier_id = match activated_signal.barrier_id() {
                     Some(ActivatedBarrier::Barrier(id)) => Some(id.get()),
                     Some(ActivatedBarrier::UnknownBarrier) | None => None,
@@ -908,26 +1117,145 @@ async fn run_input_capture(
                     edge,
                     cursor_position: activated_signal.cursor_position(),
                 };
-                if signals.send(signal).await.is_err() {
+                if !send_capture_signal(
+                    &signals,
+                    &mut commands,
+                    &prepared.capture,
+                    &prepared.session,
+                    &mut stop_reply,
+                    signal,
+                )
+                .await
+                {
                     break 'events;
                 }
             }
             deactivated_signal = deactivated.next() => {
                 let Some(deactivated_signal) = deactivated_signal else {
-                    let _ = signals.send(CaptureSignal::Disconnected).await;
+                    let _ = send_capture_signal(
+                        &signals,
+                        &mut commands,
+                        &prepared.capture,
+                        &prepared.session,
+                        &mut stop_reply,
+                        CaptureSignal::Disconnected,
+                    ).await;
                     break 'events;
                 };
-                if signals
-                    .send(CaptureSignal::Deactivated {
+                if !send_capture_signal(
+                    &signals,
+                    &mut commands,
+                    &prepared.capture,
+                    &prepared.session,
+                    &mut stop_reply,
+                    CaptureSignal::Deactivated {
                         activation_id: deactivated_signal.activation_id(),
-                    })
-                    .await
-                    .is_err()
+                    },
+                )
+                .await
                 {
                     break 'events;
                 }
             }
+            disabled_signal = disabled.next() => {
+                if disabled_signal.is_some() {
+                    if capture_enabled {
+                        capture_enabled = false;
+                        tracing::warn!("InputCapture portal disabled capture; session remains suspended until restarted");
+                        if !send_capture_signal(
+                            &signals,
+                            &mut commands,
+                            &prepared.capture,
+                            &prepared.session,
+                            &mut stop_reply,
+                            CaptureSignal::Disabled,
+                        )
+                        .await
+                        {
+                            break 'events;
+                        }
+                    }
+                } else {
+                    let _ = send_capture_signal(
+                        &signals,
+                        &mut commands,
+                        &prepared.capture,
+                        &prepared.session,
+                        &mut stop_reply,
+                        CaptureSignal::Disconnected,
+                    ).await;
+                    break 'events;
+                }
+            }
+            zones_signal = zones_changed.next() => {
+                if zones_signal.is_none() {
+                    let _ = send_capture_signal(
+                        &signals,
+                        &mut commands,
+                        &prepared.capture,
+                        &prepared.session,
+                        &mut stop_reply,
+                        CaptureSignal::Disconnected,
+                    ).await;
+                    break 'events;
+                }
+                if !capture_enabled {
+                    continue;
+                }
+                match configure_pointer_barriers(&prepared.capture, &prepared.session, &edges).await {
+                    Ok(config) => {
+                        prepared.barrier_edges = config.barrier_edges;
+                        prepared.width = config.width;
+                        prepared.height = config.height;
+                        match prepared.capture.enable(&prepared.session, Default::default()).await {
+                            Ok(()) => {
+                                capture_enabled = true;
+                                if !send_capture_signal(
+                                    &signals,
+                                    &mut commands,
+                                    &prepared.capture,
+                                    &prepared.session,
+                                    &mut stop_reply,
+                                    CaptureSignal::DimensionsChanged {
+                                        width: prepared.width,
+                                        height: prepared.height,
+                                    },
+                                ).await {
+                                    break 'events;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("failed to re-enable InputCapture after zones changed: {err}");
+                                let _ = send_capture_signal(
+                                    &signals,
+                                    &mut commands,
+                                    &prepared.capture,
+                                    &prepared.session,
+                                    &mut stop_reply,
+                                    CaptureSignal::Disconnected,
+                                ).await;
+                                break 'events;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to rebuild InputCapture barriers after zones changed: {err}");
+                        let _ = send_capture_signal(
+                            &signals,
+                            &mut commands,
+                            &prepared.capture,
+                            &prepared.session,
+                            &mut stop_reply,
+                            CaptureSignal::Disconnected,
+                        ).await;
+                        break 'events;
+                    }
+                }
+            }
             event = prepared.events.next() => {
+                if !capture_enabled {
+                    continue;
+                }
                 match event {
                     Some(Ok(event)) => {
                         let mut converted = Vec::new();
@@ -935,6 +1263,7 @@ async fn run_input_capture(
                             event,
                             &prepared.context,
                             &mut scroll_acc,
+                            &mut discrete_scroll_acc,
                             &mut converted,
                         );
                         for signal in converted {
@@ -943,11 +1272,25 @@ async fn run_input_capture(
                     }
                     Some(Err(err)) => {
                         tracing::warn!("EIS event stream failed: {err}");
-                        let _ = signals.send(CaptureSignal::Disconnected).await;
+                        let _ = send_capture_signal(
+                            &signals,
+                            &mut commands,
+                            &prepared.capture,
+                            &prepared.session,
+                            &mut stop_reply,
+                            CaptureSignal::Disconnected,
+                        ).await;
                         break 'events;
                     }
                     None => {
-                        let _ = signals.send(CaptureSignal::Disconnected).await;
+                        let _ = send_capture_signal(
+                            &signals,
+                            &mut commands,
+                            &prepared.capture,
+                            &prepared.session,
+                            &mut stop_reply,
+                            CaptureSignal::Disconnected,
+                        ).await;
                         break 'events;
                     }
                 }
@@ -964,10 +1307,84 @@ async fn run_input_capture(
     }
 }
 
+async fn handle_capture_command(
+    command: Option<CaptureCommand>,
+    capture: &InputCapture,
+    session: &Arc<ashpd::desktop::Session<InputCapture>>,
+    stop_reply: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) -> bool {
+    match command {
+        Some(CaptureCommand::Release {
+            activation_id,
+            cursor_position,
+            reply,
+        }) => {
+            let result = capture
+                .release(
+                    session,
+                    ReleaseOptions::default()
+                        .set_activation_id(activation_id)
+                        .set_cursor_position(cursor_position),
+                )
+                .await
+                .map_err(|err| MediaError::InputUnavailable(err.to_string()));
+            let _ = reply.send(result);
+            false
+        }
+        Some(CaptureCommand::Stop { reply }) => {
+            *stop_reply = Some(reply);
+            true
+        }
+        None => true,
+    }
+}
+
+async fn send_capture_signal(
+    signals: &tokio::sync::mpsc::Sender<CaptureSignal>,
+    commands: &mut tokio::sync::mpsc::Receiver<CaptureCommand>,
+    capture: &InputCapture,
+    session: &Arc<ashpd::desktop::Session<InputCapture>>,
+    stop_reply: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    signal: CaptureSignal,
+) -> bool {
+    let send = signals.send(signal);
+    tokio::pin!(send);
+    loop {
+        match next_capture_send_action(commands, send.as_mut()).await {
+            CaptureSendAction::Command(command) => {
+                if handle_capture_command(command, capture, session, stop_reply).await {
+                    return false;
+                }
+            }
+            CaptureSendAction::SignalSent(sent) => return sent,
+        }
+    }
+}
+
+enum CaptureSendAction {
+    Command(Option<CaptureCommand>),
+    SignalSent(bool),
+}
+
+async fn next_capture_send_action<F>(
+    commands: &mut tokio::sync::mpsc::Receiver<CaptureCommand>,
+    mut send: Pin<&mut F>,
+) -> CaptureSendAction
+where
+    F: Future<Output = Result<(), tokio::sync::mpsc::error::SendError<CaptureSignal>>>,
+{
+    tokio::select! {
+        biased;
+        command = commands.recv() => CaptureSendAction::Command(command),
+        result = &mut send => CaptureSendAction::SignalSent(result.is_ok()),
+    }
+}
+
 fn convert_ei_event(
     event: EiEvent,
     context: &ei::Context,
     scroll_acc: &mut (f32, f32),
+    discrete_scroll_acc: &mut (i64, i64),
     out: &mut Vec<CaptureSignal>,
 ) {
     match event {
@@ -997,16 +1414,20 @@ fn convert_ei_event(
             pressed: matches!(key.state, ei::keyboard::KeyState::Press),
         })),
         EiEvent::ScrollDiscrete(scroll) => {
-            if scroll.discrete_dy != 0 {
+            let vertical_steps =
+                discrete_scroll_steps(scroll.discrete_dy, &mut discrete_scroll_acc.1);
+            if vertical_steps != 0 {
                 out.push(CaptureSignal::Input(CaptureInput::Axis {
                     vertical: true,
-                    steps: scroll.discrete_dy.clamp(-64, 64),
+                    steps: vertical_steps,
                 }));
             }
-            if scroll.discrete_dx != 0 {
+            let horizontal_steps =
+                discrete_scroll_steps(scroll.discrete_dx, &mut discrete_scroll_acc.0);
+            if horizontal_steps != 0 {
                 out.push(CaptureSignal::Input(CaptureInput::Axis {
                     vertical: false,
-                    steps: scroll.discrete_dx.clamp(-64, 64),
+                    steps: horizontal_steps,
                 }));
             }
         }
@@ -1052,29 +1473,27 @@ fn convert_ei_event(
     }
 }
 
-fn barrier_position(
-    edge: &str,
-    region: ashpd::desktop::input_capture::Region,
-) -> Result<BarrierPosition, MediaError> {
-    let width = i32::try_from(region.width())
-        .map_err(|_| MediaError::InputUnavailable("invalid screen region width".to_string()))?;
-    let height = i32::try_from(region.height())
-        .map_err(|_| MediaError::InputUnavailable("invalid screen region height".to_string()))?;
-    if width <= 0 || height <= 0 {
-        return Err(MediaError::InputUnavailable(
-            "empty InputCapture screen region".to_string(),
-        ));
-    }
-    let x = region.x_offset();
-    let y = region.y_offset();
-    let position = match edge {
-        "left" => BarrierPosition::new(x, y, x, y + height - 1),
-        "right" => BarrierPosition::new(x + width, y, x + width, y + height - 1),
-        "top" => BarrierPosition::new(x, y, x + width - 1, y),
-        "bottom" => BarrierPosition::new(x, y + height, x + width - 1, y + height),
+fn discrete_scroll_steps(units: i32, remainder: &mut i64) -> i32 {
+    let accumulated = *remainder + i64::from(units);
+    let steps = accumulated / 120;
+    *remainder = accumulated % 120;
+    steps.clamp(-64, 64) as i32
+}
+
+fn barrier_position(segment: &BarrierSegment) -> Result<BarrierPosition, MediaError> {
+    let line = i32::try_from(segment.line)
+        .map_err(|_| MediaError::InputUnavailable("invalid screen barrier position".to_string()))?;
+    let start = i32::try_from(segment.start)
+        .map_err(|_| MediaError::InputUnavailable("invalid screen barrier start".to_string()))?;
+    let end = i32::try_from(segment.end - 1)
+        .map_err(|_| MediaError::InputUnavailable("invalid screen barrier end".to_string()))?;
+    let position = match segment.edge.as_str() {
+        "left" | "right" => BarrierPosition::new(line, start, line, end),
+        "top" | "bottom" => BarrierPosition::new(start, line, end, line),
         _ => {
             return Err(MediaError::InputUnavailable(format!(
-                "invalid Universal Control edge {edge:?}"
+                "invalid Universal Control edge {:?}",
+                segment.edge
             )));
         }
     };
@@ -1757,12 +2176,170 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::sync::{mpsc, oneshot};
 
     use super::{
-        CaptureCrop, EncodedOutput, H264Encoder, InputCapabilities, MediaError, capture_geometry,
-        choose_encoder, pipeline_arguments, video_bitrate_kbps,
+        CaptureCommand, CaptureCrop, CaptureInput, CaptureSendAction, CaptureSignal, EncodedOutput,
+        H264Encoder, InputCapabilities, MediaError, ScreenRegion, capture_geometry, choose_encoder,
+        discrete_scroll_steps, exposed_barrier_segments, next_capture_send_action,
+        pipeline_arguments, screen_dimensions, video_bitrate_kbps,
     };
+
+    #[test]
+    fn barriers_cover_only_exposed_segments_of_union_boundaries() {
+        let regions = [
+            ScreenRegion {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            ScreenRegion {
+                x: 100,
+                y: 25,
+                width: 100,
+                height: 50,
+            },
+        ];
+
+        let right = exposed_barrier_segments("right", &regions).unwrap();
+        let right_edges: Vec<_> = right
+            .iter()
+            .map(|segment| (segment.line, segment.start, segment.end))
+            .collect();
+        assert_eq!(right_edges, [(100, 0, 25), (100, 75, 100), (200, 25, 75)]);
+
+        let left = exposed_barrier_segments("left", &regions).unwrap();
+        assert_eq!(
+            left.iter()
+                .map(|segment| (segment.line, segment.start, segment.end))
+                .collect::<Vec<_>>(),
+            [(0, 0, 100)]
+        );
+    }
+
+    #[test]
+    fn capture_dimensions_cover_negative_region_offsets() {
+        let regions = [
+            ScreenRegion {
+                x: -120,
+                y: -40,
+                width: 120,
+                height: 40,
+            },
+            ScreenRegion {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+        ];
+        assert_eq!(screen_dimensions(&regions), (920, 640));
+    }
+
+    #[test]
+    fn discrete_scroll_units_accumulate_fractional_steps_on_both_axes() {
+        let mut vertical_remainder = 0;
+        assert_eq!(discrete_scroll_steps(120, &mut vertical_remainder), 1);
+        assert_eq!(discrete_scroll_steps(60, &mut vertical_remainder), 0);
+        assert_eq!(discrete_scroll_steps(60, &mut vertical_remainder), 1);
+        assert_eq!(discrete_scroll_steps(-120, &mut vertical_remainder), -1);
+        let mut horizontal_remainder = 0;
+        assert_eq!(discrete_scroll_steps(60, &mut horizontal_remainder), 0);
+        assert_eq!(discrete_scroll_steps(60, &mut horizontal_remainder), 1);
+        assert_eq!(horizontal_remainder, 0);
+        assert_eq!(
+            discrete_scroll_steps(120 * 80, &mut horizontal_remainder),
+            64
+        );
+    }
+
+    #[tokio::test]
+    async fn release_and_stop_commands_are_serviced_while_signals_are_backpressured() {
+        let (signals, mut output) = mpsc::channel(1);
+        let mut pending = VecDeque::from([
+            CaptureSignal::Input(CaptureInput::Button {
+                button: 1,
+                pressed: true,
+            }),
+            CaptureSignal::Input(CaptureInput::Button {
+                button: 1,
+                pressed: false,
+            }),
+            CaptureSignal::Input(CaptureInput::Key {
+                keycode: 30,
+                pressed: true,
+            }),
+            CaptureSignal::Input(CaptureInput::Key {
+                keycode: 30,
+                pressed: false,
+            }),
+        ]);
+        let (command_tx, mut command_rx) = mpsc::channel(1);
+        assert!(signals.try_send(CaptureSignal::Disabled).is_ok());
+        let (reply, replied) = oneshot::channel();
+        assert!(
+            command_tx
+                .send(CaptureCommand::Release {
+                    activation_id: Some(1),
+                    cursor_position: Some((10.0, 20.0)),
+                    reply,
+                })
+                .await
+                .is_ok()
+        );
+
+        let send = signals.send(pending.front().unwrap().clone());
+        tokio::pin!(send);
+        match next_capture_send_action(&mut command_rx, send.as_mut()).await {
+            CaptureSendAction::Command(Some(CaptureCommand::Release { reply, .. })) => {
+                let _ = reply.send(Ok(()));
+            }
+            _ => panic!("release command was not serviced while the signal send was blocked"),
+        }
+        assert!(replied.await.unwrap().is_ok());
+
+        assert!(matches!(output.recv().await, Some(CaptureSignal::Disabled)));
+        assert!(matches!(
+            next_capture_send_action(&mut command_rx, send.as_mut()).await,
+            CaptureSendAction::SignalSent(true)
+        ));
+        assert_eq!(output.recv().await, pending.pop_front());
+        for expected in pending.drain(..) {
+            let send = signals.send(expected.clone());
+            tokio::pin!(send);
+            assert!(matches!(
+                next_capture_send_action(&mut command_rx, send.as_mut()).await,
+                CaptureSendAction::SignalSent(true)
+            ));
+            assert_eq!(output.recv().await, Some(expected));
+        }
+
+        assert!(signals.try_send(CaptureSignal::Disabled).is_ok());
+        let (command_tx, mut command_rx) = mpsc::channel(1);
+        let (reply, stopped) = oneshot::channel();
+        assert!(
+            command_tx
+                .send(CaptureCommand::Stop { reply })
+                .await
+                .is_ok()
+        );
+        let send = signals.send(CaptureSignal::Input(CaptureInput::Key {
+            keycode: 30,
+            pressed: true,
+        }));
+        tokio::pin!(send);
+        match next_capture_send_action(&mut command_rx, send.as_mut()).await {
+            CaptureSendAction::Command(Some(CaptureCommand::Stop { reply })) => {
+                let _ = reply.send(());
+            }
+            _ => panic!("stop command was not serviced while the signal send was blocked"),
+        }
+        assert!(stopped.await.is_ok());
+    }
 
     #[test]
     fn capture_uses_portal_size_when_no_window_dimensions_are_known() {

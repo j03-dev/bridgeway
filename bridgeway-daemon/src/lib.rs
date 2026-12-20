@@ -183,17 +183,9 @@ impl Daemon {
                 "invalid edge target device".to_string(),
             ));
         }
-        {
-            let mut edges = self.edges.lock().await;
-            if edge == "none" {
-                edges.remove(&device_id);
-            } else {
-                edges.insert(device_id.clone(), edge.clone());
-            }
-            crate::edges::save_edges(&edges)
-                .await
-                .map_err(zbus::fdo::Error::Failed)?;
-        }
+        crate::edges::update_edge_assignment(&self.edges, &device_id, &edge)
+            .await
+            .map_err(zbus::fdo::Error::Failed)?;
         if let Err(err) = self.mesh.set_edge(&device_id, &edge).await {
             tracing::warn!("failed to propagate edge assignment to {device_id}: {err}");
         }
