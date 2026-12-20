@@ -29,7 +29,7 @@ Screen/second-screen casting is not part of this milestone. See
 | `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send`, `clipboard` |
 | Cloud sync of `trusted-devices.json` | ✅ Google Drive (when GOA grants Drive scope) / Nextcloud/ownCloud/WebDAV |
 | File/image drop over QUIC (`SendFile`, zstd/raw chunks, auto-open) | ✅ Implemented |
-| Universal Clipboard (portal lazy fetch, `wl-clipboard`/file fallback) | ✅ Implemented |
+| Universal Clipboard (portal lazy fetch, xclip/`wl-clipboard`/file fallback, file-list copy) | ✅ Implemented |
 | GNOME Shell Quick Settings, edge drop zones, Nautilus menu | ⏳ Phase 3 |
 | Window cast, GTK4 viewer | ✅ Implemented |
 | Universal Control / libei | ⏳ Phase 5 |
@@ -111,8 +111,12 @@ Screen/second-screen casting is not part of this milestone. See
 
   Local changes are announced with `ClipboardOffer { offer_id, mime_types,
   byte_size, sha256 }` (canonical types `text/plain;charset=utf-8`,
-  `text/html`, `image/png`, `image/jpeg`; size/hash cover the primary payload
-  in preference order). The receiver asks for a payload with
+  `text/html`, `image/png`, `image/jpeg`, `text/uri-list` with
+  `x-special/gnome-copied-files` as an alias; preference order is
+  `image/png`, `image/jpeg`, `text/plain`, `text/html`, `text/uri-list`, so
+  copying an image from a browser sends the image itself rather than its
+  HTML/text fallback and size/hash cover the primary payload). The receiver
+  asks for a payload with
   `ClipboardRequest { offer_id, mime_type }`; the owner opens a
   unidirectional QUIC stream with a tagged `DataStreamHeader::Clipboard
   (ClipboardPayloadHeader { offer_id, mime_type, total_bytes })` followed by
@@ -120,13 +124,18 @@ Screen/second-screen casting is not part of this milestone. See
   primary payload size/hash, applies it locally and suppresses the resulting
   clipboard echo. Non-portal backends are eager: they fetch the primary type
   when a remote offer arrives; the portal backend keeps the lazy paste-time
-  fetch. Copied file lists use a separate metadata-only offer and transfer
-  their file streams on paste when the receiving backend exposes lazy
-  `SelectionTransfer` requests (the portal). `xclip`, `wl-clipboard`, and the
-  file-store fallback do not expose paste requests, so they fetch file bytes
-  eagerly when the offer arrives. To require paste-time file transfer, use
-  `BRIDGEWAY_CLIPBOARD_BACKEND=portal` on the receiving PC; the portal may ask
-  for RemoteDesktop/Clipboard permission on first use.
+  fetch. Copied file lists (`text/uri-list` / `x-special/gnome-copied-files`
+  pointing at existing local files) are published as a separate metadata-only
+  `ClipboardFilesOffer` and transferred as one `ClipboardFile` unidirectional
+  stream per file, then assembled on the receiver into a local `text/uri-list`
+  pointing at the downloaded copies (echo suppressed); the latest offer is
+  replayed to peers that connect later. When the receiving backend exposes lazy
+  `SelectionTransfer` requests (the portal), file bytes are requested only on
+  paste. `xclip`, `wl-clipboard`, and the file-store fallback do not expose
+  paste requests, so they fetch file bytes eagerly when the offer arrives. To
+  require paste-time file transfer, use `BRIDGEWAY_CLIPBOARD_BACKEND=portal` on
+  the receiving PC; the portal may ask for RemoteDesktop/Clipboard permission
+  on first use.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
   bidirectional control stream (`bridgeway-proto`); unidirectional data
   streams start with a tagged `DataStreamHeader` (`File(FileStreamHeader)` or
