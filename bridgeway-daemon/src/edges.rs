@@ -171,6 +171,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loads_valid_assignments_from_a_mixed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edges.json");
+        tokio::fs::write(
+            &path,
+            r#"{"pc-a":"left","pc-b":"top","pc-c":"none","pc-d":"diagonal"," ":"right"}"#,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            load_edges_from(&path).await,
+            HashMap::from([
+                ("pc-a".into(), "left".into()),
+                ("pc-b".into(), "top".into()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_assignments_removes_cleared_peers_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config").join("edges.json");
+        let mut edges = HashMap::from([
+            ("pc-a".into(), "left".into()),
+            ("pc-b".into(), "bottom".into()),
+        ]);
+        save_edges_to(&path, &edges).await.unwrap();
+        edges.remove("pc-a");
+        save_edges_to(&path, &edges).await.unwrap();
+
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        let persisted: HashMap<String, String> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(persisted, edges);
+    }
+
+    #[tokio::test]
     async fn missing_or_malformed_files_load_empty() {
         let dir = tempfile::tempdir().unwrap();
         assert!(
