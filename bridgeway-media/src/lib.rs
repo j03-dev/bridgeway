@@ -4,6 +4,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::remote_desktop::{
@@ -97,7 +98,7 @@ impl InputCapabilities {
 /// A RemoteDesktop session scoped to the source PC's active cast.
 pub struct RemoteInputSession {
     remote: RemoteDesktop,
-    session: ashpd::desktop::Session<RemoteDesktop>,
+    session: Arc<ashpd::desktop::Session<RemoteDesktop>>,
     capabilities: InputCapabilities,
     pipewire_node_id: u32,
     crop_left: u32,
@@ -143,15 +144,25 @@ impl RemoteInputSession {
                 return Err(err);
             }
         };
-        let devices = selected.devices();
-        let capabilities = InputCapabilities {
-            keyboard: devices.contains(DeviceType::KEYBOARD),
-            pointer: devices.contains(DeviceType::POINTER),
-        };
+        Self::from_combined(
+            remote,
+            Arc::new(session),
+            InputCapabilities {
+                keyboard: selected.devices().contains(DeviceType::KEYBOARD),
+                pointer: selected.devices().contains(DeviceType::POINTER),
+            },
+            info,
+        )
+    }
+
+    fn from_combined(
+        remote: RemoteDesktop,
+        session: Arc<ashpd::desktop::Session<RemoteDesktop>>,
+        capabilities: InputCapabilities,
+        info: &CaptureInfo,
+    ) -> Result<Self, MediaError> {
         if !capabilities.keyboard && !capabilities.pointer {
-            let detail = capabilities.detail();
-            let _ = session.close().await;
-            return Err(MediaError::InputUnavailable(detail));
+            return Err(MediaError::InputUnavailable(capabilities.detail()));
         }
         Ok(Self {
             remote,
@@ -309,21 +320,51 @@ impl RemoteInputSession {
     }
 
     pub async fn stop(self) -> Result<(), MediaError> {
-        self.session
-            .close()
-            .await
-            .map_err(|err| MediaError::InputUnavailable(err.to_string()))
+        if let Ok(session) = Arc::try_unwrap(self.session) {
+            session
+                .close()
+                .await
+                .map_err(|err| MediaError::InputUnavailable(err.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+enum PortalSession {
+    Combined(Arc<ashpd::desktop::Session<RemoteDesktop>>),
+    ScreencastOnly(ashpd::desktop::Session<Screencast>),
+}
+
+impl PortalSession {
+    async fn close(self) -> Result<(), MediaError> {
+        match self {
+            Self::Combined(session) => {
+                if let Ok(session) = Arc::try_unwrap(session) {
+                    session
+                        .close()
+                        .await
+                        .map_err(|err| MediaError::Portal(err.to_string()))?;
+                }
+                Ok(())
+            }
+            Self::ScreencastOnly(session) => session
+                .close()
+                .await
+                .map_err(|err| MediaError::Portal(err.to_string())),
+        }
     }
 }
 
 /// Active portal and GStreamer capture. Encoded data is read as bounded chunks
 /// and can be passed directly to the mesh media stream.
 pub struct CaptureSession {
-    portal_session: ashpd::desktop::Session<Screencast>,
+    portal_session: PortalSession,
     _pipewire_fd: std::os::fd::OwnedFd,
     child: Child,
     output: EncodedOutput<ChildStdout>,
     info: CaptureInfo,
+    input_session: Option<RemoteInputSession>,
+    input_error: Option<String>,
 }
 
 impl CaptureSession {
@@ -376,50 +417,126 @@ impl CaptureSession {
             .map_err(|err| MediaError::Portal(err.to_string()))?;
         ensure_capture_source_available(available_sources, source)?;
         let encoder = probe_encoder().await?;
-        let session = portal
-            .create_session(Default::default())
-            .await
-            .map_err(|err| MediaError::Portal(err.to_string()))?;
-
-        let selected = async {
-            let options = SelectSourcesOptions::default()
+        let select_options = || {
+            SelectSourcesOptions::default()
                 .set_cursor_mode(CursorMode::METADATA)
                 .set_sources(source)
                 .set_multiple(false)
-                .set_persist_mode(PersistMode::DoNot);
-            portal
-                .select_sources(&session, options)
-                .await
-                .map_err(|err| MediaError::Portal(err.to_string()))?
-                .response()
-                .map_err(|err| MediaError::Portal(err.to_string()))?;
-
-            let response = portal
-                .start(&session, None, Default::default())
-                .await
-                .map_err(|err| MediaError::Portal(err.to_string()))?
-                .response()
-                .map_err(|err| MediaError::Portal(err.to_string()))?;
-            let stream = response.streams().first().ok_or_else(|| {
-                MediaError::Unavailable("portal selected no capture stream".to_string())
-            })?;
-            let geometry = capture_geometry(stream.size(), preferred_dimensions, crop)?;
-            let node_id = stream.pipe_wire_node_id();
-            let pipewire_fd = portal
-                .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
-                .await
-                .map_err(|err| MediaError::Portal(err.to_string()))?;
-            Ok::<_, MediaError>((node_id, geometry, pipewire_fd))
-        }
-        .await;
-
-        let (node_id, geometry, pipewire_fd) = match selected {
-            Ok(selected) => selected,
-            Err(err) => {
-                let _ = session.close().await;
-                return Err(err);
-            }
+                .set_persist_mode(PersistMode::DoNot)
         };
+
+        let (portal_session, node_id, geometry, pipewire_fd, combined_remote) =
+            match RemoteDesktop::new().await {
+                Ok(remote) => {
+                    let session = remote
+                        .create_session(Default::default())
+                        .await
+                        .map_err(|err| MediaError::Portal(err.to_string()))?;
+                    let selected = async {
+                        remote
+                            .select_devices(
+                                &session,
+                                SelectDevicesOptions::default()
+                                    .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER),
+                            )
+                            .await
+                            .map_err(|err| MediaError::Portal(err.to_string()))?
+                            .response()
+                            .map_err(|err| MediaError::Portal(err.to_string()))?;
+                        portal
+                            .select_sources(&session, select_options())
+                            .await
+                            .map_err(|err| MediaError::Portal(err.to_string()))?
+                            .response()
+                            .map_err(|err| MediaError::Portal(err.to_string()))?;
+                        let response = remote
+                            .start(&session, None, StartOptions::default())
+                            .await
+                            .map_err(|err| MediaError::Portal(err.to_string()))?
+                            .response()
+                            .map_err(|err| MediaError::Portal(err.to_string()))?;
+                        let stream = response.streams().first().ok_or_else(|| {
+                            MediaError::Unavailable("portal selected no capture stream".to_string())
+                        })?;
+                        let geometry = capture_geometry(stream.size(), preferred_dimensions, crop)?;
+                        let node_id = stream.pipe_wire_node_id();
+                        let pipewire_fd = portal
+                            .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+                            .await
+                            .map_err(|err| MediaError::Portal(err.to_string()))?;
+                        Ok::<_, MediaError>((node_id, geometry, pipewire_fd, response.devices()))
+                    }
+                    .await;
+                    match selected {
+                        Ok((node_id, geometry, pipewire_fd, devices)) => {
+                            let session = Arc::new(session);
+                            let capabilities = InputCapabilities {
+                                keyboard: devices.contains(DeviceType::KEYBOARD),
+                                pointer: devices.contains(DeviceType::POINTER),
+                            };
+                            (
+                                PortalSession::Combined(session.clone()),
+                                node_id,
+                                geometry,
+                                pipewire_fd,
+                                Some((remote, session, capabilities)),
+                            )
+                        }
+                        Err(err) => {
+                            let _ = session.close().await;
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(remote_err) => {
+                    tracing::warn!(
+                        "RemoteDesktop portal unavailable ({remote_err}); starting ScreenCast-only capture"
+                    );
+                    let session = portal
+                        .create_session(Default::default())
+                        .await
+                        .map_err(|err| MediaError::Portal(err.to_string()))?;
+                    let selected = async {
+                        portal
+                            .select_sources(&session, select_options())
+                            .await
+                            .map_err(|err| MediaError::Portal(err.to_string()))?
+                            .response()
+                            .map_err(|err| MediaError::Portal(err.to_string()))?;
+                        let response = portal
+                            .start(&session, None, Default::default())
+                            .await
+                            .map_err(|err| MediaError::Portal(err.to_string()))?
+                            .response()
+                            .map_err(|err| MediaError::Portal(err.to_string()))?;
+                        let stream = response.streams().first().ok_or_else(|| {
+                            MediaError::Unavailable("portal selected no capture stream".to_string())
+                        })?;
+                        let geometry = capture_geometry(stream.size(), preferred_dimensions, crop)?;
+                        let node_id = stream.pipe_wire_node_id();
+                        let pipewire_fd = portal
+                            .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+                            .await
+                            .map_err(|err| MediaError::Portal(err.to_string()))?;
+                        Ok::<_, MediaError>((node_id, geometry, pipewire_fd))
+                    }
+                    .await;
+                    match selected {
+                        Ok((node_id, geometry, pipewire_fd)) => (
+                            PortalSession::ScreencastOnly(session),
+                            node_id,
+                            geometry,
+                            pipewire_fd,
+                            None,
+                        ),
+                        Err(err) => {
+                            let _ = session.close().await;
+                            return Err(err);
+                        }
+                    }
+                }
+            };
+
         let bitrate_kbps = video_bitrate_kbps(geometry.width, geometry.height);
         let (child, stdout) = match spawn_pipeline(
             pipewire_fd.as_fd().as_raw_fd(),
@@ -430,7 +547,7 @@ impl CaptureSession {
         ) {
             Ok(child) => child,
             Err(err) => {
-                let _ = session.close().await;
+                let _ = portal_session.close().await;
                 return Err(err);
             }
         };
@@ -448,26 +565,51 @@ impl CaptureSession {
             "portal capture started"
         );
 
+        let info = CaptureInfo {
+            window_title: window_title.into(),
+            width: geometry.width,
+            height: geometry.height,
+            crop_left: geometry.crop_left,
+            crop_top: geometry.crop_top,
+            codec: "video/x-h264".to_string(),
+            encoder,
+            pipewire_node_id: node_id,
+        };
+        let (input_session, input_error) = match combined_remote {
+            Some((remote, session, capabilities)) => {
+                match RemoteInputSession::from_combined(remote, session, capabilities, &info) {
+                    Ok(input) => (Some(input), None),
+                    Err(err) => (None, Some(err.to_string())),
+                }
+            }
+            None => (
+                None,
+                Some("RemoteDesktop portal is unavailable for this capture".to_string()),
+            ),
+        };
+
         Ok(Self {
-            portal_session: session,
+            portal_session,
             _pipewire_fd: pipewire_fd,
             child,
             output: EncodedOutput::new(stdout),
-            info: CaptureInfo {
-                window_title: window_title.into(),
-                width: geometry.width,
-                height: geometry.height,
-                crop_left: geometry.crop_left,
-                crop_top: geometry.crop_top,
-                codec: "video/x-h264".to_string(),
-                encoder,
-                pipewire_node_id: node_id,
-            },
+            info,
+            input_session,
+            input_error,
         })
     }
 
     pub fn info(&self) -> &CaptureInfo {
         &self.info
+    }
+
+    /// Take the RemoteDesktop input handle bound to this capture's portal session.
+    pub fn take_input_session(&mut self) -> Result<RemoteInputSession, String> {
+        self.input_session.take().ok_or_else(|| {
+            self.input_error
+                .clone()
+                .unwrap_or_else(|| "keyboard and pointer input are unavailable".to_string())
+        })
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, MediaError> {
@@ -487,10 +629,7 @@ impl CaptureSession {
     pub async fn stop(mut self) -> Result<(), MediaError> {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
-        self.portal_session
-            .close()
-            .await
-            .map_err(|err| MediaError::Portal(err.to_string()))
+        self.portal_session.close().await
     }
 }
 

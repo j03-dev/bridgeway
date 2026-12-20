@@ -72,6 +72,7 @@ struct ManagedSession {
     capture: Option<Arc<Mutex<Option<CaptureSession>>>>,
     capture_info: Option<CaptureInfo>,
     input: Option<Arc<Mutex<Option<RemoteInputSession>>>>,
+    input_error: Option<String>,
     incoming_offer: Option<WindowOffer>,
     viewer: Option<ViewerProcess>,
 }
@@ -171,10 +172,14 @@ impl CastManager {
     async fn start_capture_cast(
         &self,
         device_id: &str,
-        capture: CaptureSession,
+        mut capture: CaptureSession,
         kind: CastKind,
     ) -> Result<String, CastError> {
         let info = capture.info().clone();
+        let (initial_input, input_error) = match capture.take_input_session() {
+            Ok(input) => (Some(input), None),
+            Err(err) => (None, Some(err)),
+        };
         let session_id = new_session_id();
         let capture = Arc::new(Mutex::new(Some(capture)));
         let (cancel_tx, _cancel_rx) = watch::channel(false);
@@ -187,7 +192,8 @@ impl CastManager {
                 cancel_tx,
                 capture: Some(capture),
                 capture_info: Some(info.clone()),
-                input: Some(Arc::new(Mutex::new(None))),
+                input: Some(Arc::new(Mutex::new(initial_input))),
+                input_error,
                 incoming_offer: None,
                 viewer: None,
             },
@@ -530,6 +536,7 @@ impl CastManager {
                 capture: None,
                 capture_info: None,
                 input: None,
+                input_error: None,
                 incoming_offer: Some(window.clone()),
                 viewer: None,
             },
@@ -538,7 +545,7 @@ impl CastManager {
     }
 
     pub async fn handle_cast_answer(&self, answer: IncomingCastAnswer) {
-        let (capture, input, capture_info) = {
+        let (capture, input, input_error, capture_info) = {
             let mut sessions = self.inner.sessions.lock().await;
             let Some(session) = sessions.get_mut(&answer.session_id) else {
                 return;
@@ -554,10 +561,11 @@ impl CastManager {
                 (
                     session.capture.clone(),
                     session.input.clone(),
+                    session.input_error.clone(),
                     session.capture_info.clone(),
                 )
             } else {
-                (None, None, None)
+                (None, None, None, None)
             }
         };
         if !answer.accepted {
@@ -596,52 +604,35 @@ impl CastManager {
                 let _ = manager.stop_session(&task_session_id).await;
             }
         });
-        if let (Some(input), Some(info)) = (input, capture_info) {
-            let manager = self.clone();
-            let session_id = session_id.clone();
-            let peer_id = peer_id.clone();
-            tokio::spawn(async move {
-                match RemoteInputSession::start(&info).await {
-                    Ok(remote_input) => {
-                        let capabilities = remote_input.capabilities();
-                        let active = {
-                            let sessions = manager.inner.sessions.lock().await;
-                            sessions.get(&session_id).is_some_and(|session| {
-                                session.peer_id == peer_id
-                                    && session.role == CastRole::Source
-                                    && session.state == CastState::Active
-                            })
-                        };
-                        if active {
-                            *input.lock().await = Some(remote_input);
-                            manager
-                                .emit_input_status(
-                                    &session_id,
-                                    &peer_id,
-                                    capabilities,
-                                    capabilities.detail(),
-                                )
-                                .await;
-                        } else {
-                            let _ = remote_input.stop().await;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!("cast {session_id} input permission unavailable: {err}");
-                        manager
-                            .emit_input_status(
-                                &session_id,
-                                &peer_id,
-                                InputCapabilities {
-                                    keyboard: false,
-                                    pointer: false,
-                                },
-                                err.to_string(),
-                            )
-                            .await;
-                    }
-                }
-            });
+        if let (Some(input), Some(_info)) = (input, capture_info) {
+            let capabilities = input
+                .lock()
+                .await
+                .as_ref()
+                .map(RemoteInputSession::capabilities);
+            if let Some(capabilities) = capabilities {
+                self.emit_input_status(
+                    &session_id,
+                    &peer_id,
+                    capabilities,
+                    capabilities.detail(),
+                )
+                .await;
+            } else {
+                let detail = input_error
+                    .unwrap_or_else(|| "keyboard and pointer input are unavailable".to_string());
+                tracing::warn!("cast {session_id} input permission unavailable: {detail}");
+                self.emit_input_status(
+                    &session_id,
+                    &peer_id,
+                    InputCapabilities {
+                        keyboard: false,
+                        pointer: false,
+                    },
+                    detail,
+                )
+                .await;
+            }
         }
         self.emit_session_changed(&session_id, &peer_id, "active")
             .await;
