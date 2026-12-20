@@ -9,11 +9,13 @@ with the goal of Handoff/AirDrop-like behavior:
 - Live window casting
 - Cross-screen cursor and keyboard (Universal Control)
 
-**Status: Phase 1 + Phase 1.5 + Phase 2, plus GNOME window casting.** Identity,
-discovery, TOFU trust, the QUIC mesh, cloud sync of `trusted-devices.json`,
-file/image transfer, clipboard sync, and interactive window casting work.
-Screen/second-screen casting is not part of this milestone. See
-[Roadmap](#roadmap).
+**Status: Phase 1 + Phase 1.5 + Phase 2, plus GNOME window casting and a
+Universal Control MVP.** Identity, discovery, TOFU trust, the QUIC mesh, cloud
+sync of `trusted-devices.json`, file/image transfer, clipboard sync, and
+interactive window casting work. Universal Control relays relative pointer,
+button, scroll and keyboard input across assigned screen edges (no absolute
+warp/auto-handback yet). Screen/second-screen casting is not part of this
+milestone. See [Roadmap](#roadmap).
 
 ## Current status
 
@@ -25,14 +27,14 @@ Screen/second-screen casting is not part of this milestone. See
 | TOFU trust store (`trusted-devices.json`) | ✅ Implemented |
 | Rotating HMAC beacon advertised over mDNS | ✅ Implemented |
 | QUIC/mTLS mesh with certificate fingerprint check | ✅ Implemented |
-| Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods + `SendFile` + `GetClipboardStatus` |
-| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send`, `clipboard` |
+| Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods + `SendFile` + clipboard + cast + Universal Control |
+| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send`, `clipboard`, `uc` (+ `cast`, `stop`) |
 | Cloud sync of `trusted-devices.json` | ✅ Google Drive (when GOA grants Drive scope) / Nextcloud/ownCloud/WebDAV |
 | File/image drop over QUIC (`SendFile`, zstd/raw chunks, auto-open) | ✅ Implemented |
 | Universal Clipboard (portal lazy fetch, xclip/`wl-clipboard`/file fallback, file-list copy) | ✅ Implemented |
 | GNOME Shell Quick Settings, edge drop zones, Nautilus menu | ⏳ Phase 3 |
 | Window cast, GTK4 viewer | ✅ Implemented |
-| Universal Control / libei | ⏳ Phase 5 |
+| Universal Control / libei | ✅ MVP (relative motion, buttons, scroll, keys; no absolute warp/auto-handback) |
 
 ## How it works
 
@@ -96,9 +98,9 @@ Screen/second-screen casting is not part of this milestone. See
     GNOME, which otherwise shows up as a blinking `wl-clipboard` app in the
     dock. Polls every 750 ms via `xclip -target TARGETS`.
   - **wl-clipboard** (`wl-paste`/`wl-copy`, fallback when `DISPLAY`/`xclip`
-    is unavailable): works on niri and GNOME Wayland without a portal dialog.
+    is unavailable): works on GNOME and niri Wayland without a portal dialog.
     It uses `wl-paste --watch` when the compositor supports the data-control
-    protocol (niri) and falls back to polling otherwise (GNOME/Mutter).
+    protocol (niri, sway) and falls back to polling otherwise (GNOME/Mutter).
   - **portal** (`org.freedesktop.portal.Clipboard` on a RemoteDesktop
     session): lazy model. A remote offer is claimed locally with
     `SetSelection`; the payload is requested from the peer only when a local
@@ -136,6 +138,28 @@ Screen/second-screen casting is not part of this milestone. See
   require paste-time file transfer, use `BRIDGEWAY_CLIPBOARD_BACKEND=portal` on
   the receiving PC; the portal may ask for RemoteDesktop/Clipboard permission
   on first use.
+- **Universal Control**: each local edge assignment (`SetDeviceEdge` /
+  `bridgewayctl uc edge`) is persisted in `edges.json`, stored in the mesh and
+  propagated to the peer as `EdgeAssignment` (replayed on reconnect). The
+  daemon creates InputCapture portal barriers only for edges assigned to
+  online peers (one barrier per screen region and edge). When the pointer
+  reaches a barrier, the capturing PC offers an `InputHandoff`; the receiving
+  PC starts a RemoteDesktop injector session (the portal may prompt for
+  permission on first use) and accepts only if the sender previously assigned
+  that edge to it. Relative pointer motion, buttons, scroll steps and evdev
+  keycodes are then relayed as `PointerMotion` / `PointerButton` /
+  `PointerAxis` / `KeyboardKey` frames, gated on an accepted, active session
+  in both directions. Capture uses `org.freedesktop.portal.InputCapture` + EIS
+  through `reis` on a dedicated thread; injection uses
+  `NotifyPointerMotion` / buttons / axis and `NotifyKeyboardKeycode` (not
+  keysym). Releasing capture or ending the session (`bridgewayctl uc
+  release`, the source capture ending, or peer disconnect) sends `InputRelease`
+  and releases pressed keys/buttons on the receiver. `GetInputControlStatus`
+  and `InputControlChanged` expose state
+  (`idle | starting | waiting | active | incoming | unavailable`), peer, edge,
+  session and detail. This MVP has no absolute cursor warp or automatic
+  hand-back when crossing a remote screen edge, and GNOME Shell edge/status
+  UI is still Phase 3.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
   bidirectional control stream (`bridgeway-proto`); unidirectional data
   streams start with a tagged `DataStreamHeader` (`File(FileStreamHeader)` or
@@ -146,8 +170,10 @@ Screen/second-screen casting is not part of this milestone. See
 
 ## Requirements
 
-- Linux with a running session D-Bus (GNOME, niri, or another Wayland/desktop
-  session).
+- Linux with a running session D-Bus. The primary target is **GNOME Shell on
+  Wayland** (Fedora, Mutter, portals); **niri** and other Wayland/desktop
+  sessions are supported as a secondary target through the CLI and D-Bus, with
+  no Shell integration.
 - Rust 1.85+ (edition 2024; tested with Rust 1.100) and `pkg-config`.
 - **GTK4 & Graphene development packages** (required to build `bridgeway-viewer`):
   `gtk4`, `graphene`.
@@ -157,6 +183,11 @@ Screen/second-screen casting is not part of this milestone. See
   `openh264dec`).
 - **GNOME Online Accounts** (`goa-daemon`) with an active account (or set
   `BRIDGEWAY_DEV_ACCOUNT_FINGERPRINT` for local dev testing).
+- **Portals for Universal Control**: `org.freedesktop.portal.InputCapture`
+  (with EIS support) on the capturing PC and
+  `org.freedesktop.portal.RemoteDesktop` on the receiving PC. On GNOME these
+  are provided by `xdg-desktop-portal-gnome`; compositors without the
+  InputCapture portal report `input control: unavailable`.
 - **Clipboard & media auto-open (optional/recommended)**: `xclip`,
   `wl-clipboard`, `mpv` (video), `loupe` (images; `totem` fallback).
 - LAN multicast DNS reachable; allow inbound UDP on the daemon's advertised
@@ -258,6 +289,10 @@ In another terminal:
 # Send a file; --show requests auto-open on the receiver
 ./target/release/bridgewayctl send --to "<device_id or hostname>" ./screenshot.png
 ./target/release/bridgewayctl send --show --to "<device_id or hostname>" ./video.mp4
+# Universal Control: status, edge assignment and release
+./target/release/bridgewayctl uc status
+./target/release/bridgewayctl uc edge "<device_id or hostname>" right
+./target/release/bridgewayctl uc release
 ```
 
 Example `status` output once two PCs are connected:
@@ -267,6 +302,7 @@ account: google
 fingerprint: 0123...cdef
 <device_id>  <hostname>  online=true  nearby=true  edge=none
 clipboard: wl-clipboard
+input control: idle
 ```
 
 Local data files (under `${XDG_DATA_HOME:-~/.local/share}/bridgeway/`):
@@ -278,6 +314,8 @@ Local data files (under `${XDG_DATA_HOME:-~/.local/share}/bridgeway/`):
   The legacy plain-array device format is still accepted on load.
 - `clipboard/` — file-store clipboard fallback (`selection.json` + payload
   files), used only when `BRIDGEWAY_CLIPBOARD_BACKEND=file` or as a fallback.
+- `edges.json` — local screen-edge assignments keyed by peer `device_id`
+  (`left | right | top | bottom`); override with `BRIDGEWAY_EDGES_FILE`.
 
 ## Local D-Bus API
 
@@ -298,7 +336,7 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `GetActiveAccount` | `() -> (bss)` | `(available, provider_type, account_fingerprint)` |
 | `SyncAccountDevices` | `() -> u` | Fetch/merge/push cloud trust cache; returns trusted device count. Returns a D-Bus error when cloud sync fails (e.g. GOA token lacks Google Drive scope). Without a cloud backend, returns local count |
 | `GetAccountDevices` | `() -> a(ssbbs)` | `(device_id, name, is_online, is_nearby, assigned_edge)` |
-| `SetDeviceEdge` | `(ss)` | `device_id`, one of `left`, `right`, `top`, `bottom`, `none` |
+| `SetDeviceEdge` | `(ss)` | `device_id`, one of `left`, `right`, `top`, `bottom`, `none`; persisted in `edges.json` and propagated to the peer |
 | `RevokeDevice` | `(s) -> b` | Remove a device from local trust store |
 | `SendFile` | `(ssb) -> s` | `(device_id, file_uri_or_path, auto_open)`; returns `transfer_id` and streams over QUIC in the background |
 | `GetClipboardStatus` | `() -> (ssss)` | `(backend, local_offer_id, remote_offer_id, last_mime_type)` for the Universal Clipboard |
@@ -309,6 +347,8 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `AcceptCast` | `(s)` | Accepts a pending incoming window cast |
 | `RejectCast` | `(s)` | Rejects a pending incoming window cast |
 | `StopSession` | `(s)` | Stops an active cast session |
+| `GetInputControlStatus` | `() -> (sssss)` | `(state, peer_device, edge, session_id, detail)` for Universal Control; state is `idle`, `starting`, `waiting`, `active`, `incoming` or `unavailable` |
+| `ReleaseInputSession` | `(s) -> b` | Releases the active Universal Control session (empty `session_id` releases whichever is active); returns whether a session was released |
 
 ### Signals
 
@@ -322,6 +362,8 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
   (emitted after the receiver accepts and its viewer starts)
 - `CastSessionChanged(session_id, peer_id, state)`
   (`active`, `stopped`, or `rejected`)
+- `InputControlChanged(state, peer_device, edge, session_id, detail)`
+  (emitted when the Universal Control state changes)
 
 ## Workspace layout
 
@@ -333,10 +375,11 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `bridgeway-net` | mDNS discovery and QUIC/mTLS mesh |
 | `bridgeway-sync` | Cloud `trusted-devices.json` sync (Google Drive, WebDAV/Nextcloud) and merge rules |
 | `bridgeway-clipboard` | Local clipboard backends: portal (lazy), `xclip`, `wl-clipboard` and file store |
-| `bridgeway-daemon` | `bridgewayd` daemon, clipboard coordinator, D-Bus interface and `bridgewayctl` CLI |
+| `bridgeway-daemon` | `bridgewayd` daemon, clipboard and Universal Control coordinators, D-Bus interface and `bridgewayctl` CLI |
+| `bridgeway-media` | Screen/window capture, GStreamer encode, RemoteDesktop input injection and InputCapture/EIS barriers |
+| `bridgeway-viewer` | GTK4 viewer for incoming casts |
 
-GNOME Shell integration is provided by `gnome-extension`; `bridgeway-media` and
-`bridgeway-viewer` provide window capture and playback.
+GNOME Shell integration is provided by `gnome-extension`.
 
 ## Testing
 
@@ -346,9 +389,10 @@ cargo test --workspace
 ```
 
 The end-to-end local mesh test (two in-process peers discover each other over
-mDNS, complete the QUIC/mTLS handshake, TOFU-trust each other, transfer a file
-and exchange a clipboard offer/request/payload) is ignored by default because
-it needs multicast DNS:
+mDNS, complete the QUIC/mTLS handshake, TOFU-trust each other, transfer a file,
+exchange a clipboard offer/request/payload, negotiate Universal Control
+edge/handoff/input relay/release and exercise casts) is ignored by default
+because it needs multicast DNS:
 
 ```bash
 cargo test -p bridgeway-net --test mesh -- --ignored --nocapture
@@ -401,7 +445,16 @@ dbus-run-session -- bash -lc '
 7. Copy text, HTML or an image on one PC; on the other PC, `bridgewayctl
    clipboard` should show the remote offer and pasting (Ctrl+V) should fetch
    the payload only at that moment with the portal backend.
-8. `bridgewayctl revoke <device_id>` removes local trust and triggers a cloud
+8. Universal Control: on PC A assign its right edge to PC B and on PC B
+   assign its left edge to PC A:
+   `bridgewayctl uc edge "<PC B>" right` on A and
+   `bridgewayctl uc edge "<PC A>" left` on B. Move the pointer into the
+   assigned edge and accept the InputCapture / RemoteDesktop portal prompts if
+   shown on first use. `bridgewayctl uc status` shows `waiting`/`active` on the
+   capturing PC and `incoming` on the receiver; `bridgewayctl uc release` ends
+   the session. Compositors without the InputCapture portal report
+   `unavailable`.
+9. `bridgewayctl revoke <device_id>` removes local trust and triggers a cloud
    sync when a backend is available, so other PCs receive the revocation
    tombstone on their next sync. Without cloud sync, revocation stays local.
 
@@ -410,8 +463,9 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
 
 ## Roadmap
 
-1. **Phase 1** — GOA identity + zero-touch QUIC mesh, niri-first via D-Bus +
-   CLI. **Current state.**
+1. **Phase 1** — GOA identity + zero-touch QUIC mesh, working first on GNOME
+   through the daemon + D-Bus API, with `bridgewayctl` as the headless
+   fallback. **Current state.**
 2. **Phase 1.5** — Cloud sync of `trusted-devices.json` (Google Drive
    `appDataFolder`, Nextcloud `/Bridgeway/trusted-devices.json`, WebDAV
    override), revocation tombstones and conflict handling. **Implemented;**
@@ -422,19 +476,22 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
    portal lazy `SetSelection`/`SelectionTransfer`/`SelectionRead`/
    `SelectionWrite`, `xclip`, `wl-clipboard` and file-store fallbacks).
 4. **Phase 3** — GNOME Shell Quick Settings, edge drag/drop zones, Nautilus
-   menu; niri equivalents through CLI/keybindings.
+   menu (primary UI); niri fallback through CLI/keybindings.
 5. **Phase 4** — Window capture with ScreenCast + GStreamer encode, GTK4 viewer
    and basic input return (**implemented**). Screen/second-screen casting is
    out of scope.
 6. **Phase 5** — Universal Control barriers and libei (`reis`) handoff
-   (spike-level).
+   (**MVP implemented**: InputCapture barriers + EIS capture, QUIC
+   handoff/relay/release, RemoteDesktop injection, persistent edges, D-Bus/CLI
+   status and release). Absolute warp, automatic hand-back, multi-monitor
+   mapping and GNOME Shell edge UI remain.
 
 ## Known limitations
 
 - This is a foundation, not yet an AirDrop/Handoff replacement: Universal
-  Control and broader desktop integration are still missing. File transfer has
-  no progress/UI notification yet (CLI + D-Bus signal only); auto-open requires
-  `mpv`, `loupe` or `totem` to be installed.
+  Control is MVP-only and broader desktop integration is still missing. File
+  transfer has no progress/UI notification yet (CLI + D-Bus signal only);
+  auto-open requires `mpv`, `loupe` or `totem` to be installed.
 - Clipboard payloads are limited to 16 MiB. The portal backend follows the
   lazy paste-time fetch but may prompt for a RemoteDesktop/Clipboard session
   permission on first start (GNOME); the `wl-clipboard` backend is eager for
@@ -461,6 +518,15 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
   `bridgewayctl cast` does not pass window dimensions and still captures the
   full monitor canvas; resizing the source window during a cast does not
   update the crop/resolution until the cast is restarted.
+- Universal Control is an MVP: it relays relative motion, buttons, scroll and
+  keycodes only, with no absolute cursor warp and no automatic hand-back when
+  the pointer exits a remote screen edge (use `bridgewayctl uc release` or end
+  the source capture). It requires `org.freedesktop.portal.InputCapture` on the
+  capturing PC and `org.freedesktop.portal.RemoteDesktop` on the receiver;
+  missing portals yield `input control: unavailable`, and a portal permission
+  prompt can appear on first use. Edges are assigned explicitly per device and
+  barriers are active only while the assigned peer is online; there is no
+  GNOME Shell edge/status UI yet.
 - The first run may wait up to a couple of seconds for GNOME Keyring service
   activation before falling back to the local `0600` file.
 - If a firewall blocks mDNS or inbound UDP on the advertised QUIC port, peers

@@ -1,21 +1,32 @@
 //! Portal-backed display capture and low-latency H.264 encoding.
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use ashpd::desktop::PersistMode;
+use ashpd::desktop::input_capture::{
+    ActivatedBarrier, Barrier, BarrierID, BarrierPosition, Capabilities as CaptureCapabilities,
+    CreateSessionOptions, InputCapture, ReleaseOptions,
+};
 use ashpd::desktop::remote_desktop::{
-    Axis, DeviceType, KeyState, NotifyKeyboardKeysymOptions, NotifyPointerAxisDiscreteOptions,
-    NotifyPointerButtonOptions, NotifyPointerMotionAbsoluteOptions, NotifyPointerMotionOptions,
-    RemoteDesktop, SelectDevicesOptions, StartOptions,
+    Axis, DeviceType, KeyState, NotifyKeyboardKeycodeOptions, NotifyKeyboardKeysymOptions,
+    NotifyPointerAxisDiscreteOptions, NotifyPointerButtonOptions,
+    NotifyPointerMotionAbsoluteOptions, NotifyPointerMotionOptions, RemoteDesktop,
+    SelectDevicesOptions, StartOptions,
 };
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
 };
 use bridgeway_proto::CHUNK_SIZE;
+use futures_util::StreamExt;
+use reis::ei;
+use reis::event::{DeviceCapability, EiEvent};
+use reis::tokio::EiConvertEventStream;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdout, Command};
 
@@ -153,6 +164,64 @@ impl RemoteInputSession {
             },
             info,
         )
+    }
+
+    /// Start a RemoteDesktop session that only injects input (no ScreenCast
+    /// stream). Used on the receiving peer of a Universal Control handoff.
+    pub async fn start_injector() -> Result<Self, MediaError> {
+        let remote = RemoteDesktop::new()
+            .await
+            .map_err(|err| MediaError::InputUnavailable(err.to_string()))?;
+        let session = remote
+            .create_session(Default::default())
+            .await
+            .map_err(|err| MediaError::InputUnavailable(err.to_string()))?;
+        let selected = async {
+            remote
+                .select_devices(
+                    &session,
+                    SelectDevicesOptions::default()
+                        .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER),
+                )
+                .await
+                .map_err(|err| MediaError::InputUnavailable(err.to_string()))?
+                .response()
+                .map_err(|err| MediaError::InputUnavailable(err.to_string()))?;
+            remote
+                .start(&session, None, StartOptions::default())
+                .await
+                .map_err(|err| MediaError::InputUnavailable(err.to_string()))?
+                .response()
+                .map_err(|err| MediaError::InputUnavailable(err.to_string()))
+        }
+        .await;
+        let selected = match selected {
+            Ok(selected) => selected,
+            Err(err) => {
+                let _ = session.close().await;
+                return Err(err);
+            }
+        };
+        let capabilities = InputCapabilities {
+            keyboard: selected.devices().contains(DeviceType::KEYBOARD),
+            pointer: selected.devices().contains(DeviceType::POINTER),
+        };
+        if !capabilities.keyboard && !capabilities.pointer {
+            let _ = session.close().await;
+            return Err(MediaError::InputUnavailable(capabilities.detail()));
+        }
+        Ok(Self {
+            remote,
+            session: Arc::new(session),
+            capabilities,
+            pipewire_node_id: 0,
+            crop_left: 0,
+            crop_top: 0,
+            width: 0,
+            height: 0,
+            absolute_motion_supported: false,
+            last_pointer_norm: None,
+        })
     }
 
     fn from_combined(
@@ -319,6 +388,104 @@ impl RemoteInputSession {
         }
     }
 
+    fn pressed_key_state(pressed: bool) -> KeyState {
+        if pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        }
+    }
+
+    /// Inject relative pointer motion (Universal Control handoff).
+    pub async fn inject_motion_delta(&mut self, dx: f32, dy: f32) -> Result<(), MediaError> {
+        if !self.capabilities.pointer {
+            return Err(MediaError::InputUnavailable(
+                "pointer access was denied".to_string(),
+            ));
+        }
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(MediaError::InputUnavailable(
+                "invalid pointer motion delta".to_string(),
+            ));
+        }
+        self.remote
+            .notify_pointer_motion(
+                &self.session,
+                f64::from(dx),
+                f64::from(dy),
+                NotifyPointerMotionOptions::default(),
+            )
+            .await
+            .map_err(|err| MediaError::InputUnavailable(err.to_string()))
+    }
+
+    /// Inject a pointer button press/release (Linux evdev button code).
+    pub async fn inject_button(&mut self, button: u32, pressed: bool) -> Result<(), MediaError> {
+        if !self.capabilities.pointer {
+            return Err(MediaError::InputUnavailable(
+                "pointer access was denied".to_string(),
+            ));
+        }
+        let button = i32::try_from(button)
+            .map_err(|_| MediaError::InputUnavailable("invalid pointer button code".to_string()))?;
+        self.remote
+            .notify_pointer_button(
+                &self.session,
+                button,
+                Self::pressed_key_state(pressed),
+                NotifyPointerButtonOptions::default(),
+            )
+            .await
+            .map_err(|err| MediaError::InputUnavailable(err.to_string()))
+    }
+
+    /// Inject discrete pointer scroll steps.
+    pub async fn inject_axis_discrete(
+        &mut self,
+        vertical: bool,
+        steps: i32,
+    ) -> Result<(), MediaError> {
+        if !self.capabilities.pointer {
+            return Err(MediaError::InputUnavailable(
+                "pointer access was denied".to_string(),
+            ));
+        }
+        let axis = if vertical {
+            Axis::Vertical
+        } else {
+            Axis::Horizontal
+        };
+        self.remote
+            .notify_pointer_axis_discrete(
+                &self.session,
+                axis,
+                steps,
+                NotifyPointerAxisDiscreteOptions::default(),
+            )
+            .await
+            .map_err(|err| MediaError::InputUnavailable(err.to_string()))
+    }
+
+    /// Inject a keyboard key press/release by Linux evdev keycode.
+    pub async fn inject_keycode(&mut self, keycode: u32, pressed: bool) -> Result<(), MediaError> {
+        if !self.capabilities.keyboard {
+            return Err(MediaError::InputUnavailable(
+                "keyboard access was denied".to_string(),
+            ));
+        }
+        let keycode = i32::try_from(keycode)
+            .map_err(|_| MediaError::InputUnavailable("invalid keyboard keycode".to_string()))?;
+        self.remote
+            .notify_keyboard_keycode(
+                &self.session,
+                keycode,
+                Self::pressed_key_state(pressed),
+                NotifyKeyboardKeycodeOptions::default(),
+            )
+            .await
+            .map_err(|err| MediaError::InputUnavailable(err.to_string()))
+    }
+
     pub async fn stop(self) -> Result<(), MediaError> {
         if let Ok(session) = Arc::try_unwrap(self.session) {
             session
@@ -328,6 +495,590 @@ impl RemoteInputSession {
         }
         Ok(())
     }
+}
+
+/// One input event captured from a Universal Control source barrier.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CaptureInput {
+    PointerMotion { dx: f32, dy: f32 },
+    Button { button: u32, pressed: bool },
+    Axis { vertical: bool, steps: i32 },
+    Key { keycode: u32, pressed: bool },
+}
+
+/// Signals produced by an [`InputCaptureSource`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureSignal {
+    Activated {
+        activation_id: Option<u32>,
+        barrier_id: Option<u32>,
+        edge: Option<String>,
+        cursor_position: Option<(f32, f32)>,
+    },
+    Deactivated {
+        activation_id: Option<u32>,
+    },
+    Input(CaptureInput),
+    Disconnected,
+}
+
+/// Active InputCapture portal session with pointer barriers on the local
+/// screen edges assigned to remote peers. Captured input is read from the
+/// portal EIS connection via `reis`.
+pub struct InputCaptureSource {
+    signals: tokio::sync::mpsc::Receiver<CaptureSignal>,
+    commands: tokio::sync::mpsc::Sender<CaptureCommand>,
+    width: u32,
+    height: u32,
+}
+
+enum CaptureCommand {
+    Release {
+        activation_id: Option<u32>,
+        cursor_position: Option<(f64, f64)>,
+        reply: tokio::sync::oneshot::Sender<Result<(), MediaError>>,
+    },
+    Stop {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+struct PreparedCapture {
+    capture: InputCapture,
+    session: Arc<ashpd::desktop::Session<InputCapture>>,
+    context: ei::Context,
+    _connection: reis::event::Connection,
+    events: EiConvertEventStream,
+    barrier_edges: HashMap<u32, String>,
+    only_edge: Option<String>,
+    width: u32,
+    height: u32,
+}
+
+impl InputCaptureSource {
+    /// Create an InputCapture session with pointer barriers on every region's
+    /// `edges` (valid edge names: `left`, `right`, `top`, `bottom`), connect
+    /// its EIS stream and enable capture.
+    pub async fn start(edges: &[String]) -> Result<Self, MediaError> {
+        let unique_edges: Vec<String> = edges
+            .iter()
+            .filter(|edge| matches!(edge.as_str(), "left" | "right" | "top" | "bottom"))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_edges.is_empty() {
+            return Err(MediaError::InputUnavailable(
+                "no screen edge is assigned for Universal Control".to_string(),
+            ));
+        }
+        let (command_tx, command_rx) = tokio::sync::mpsc::channel(8);
+        let (signal_tx, signal_rx) = tokio::sync::mpsc::channel(256);
+        let (setup_tx, setup_rx) = tokio::sync::oneshot::channel();
+        // `reis`'s high-level event stream is not `Send` (it carries
+        // non-thread-safe callback slots), so the capture loop runs on a
+        // dedicated current-thread runtime and talks to us over channels.
+        std::thread::Builder::new()
+            .name("bridgeway-input-capture".to_string())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        let _ = setup_tx.send(Err(MediaError::InputUnavailable(format!(
+                            "capture runtime: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                runtime.block_on(run_input_capture(
+                    unique_edges,
+                    command_rx,
+                    signal_tx,
+                    setup_tx,
+                ));
+            })
+            .map_err(|err| {
+                MediaError::InputUnavailable(format!("cannot spawn capture thread: {err}"))
+            })?;
+        let (width, height) = setup_rx.await.map_err(|_| {
+            MediaError::InputUnavailable(
+                "InputCapture task exited before setup completed".to_string(),
+            )
+        })??;
+        Ok(Self {
+            signals: signal_rx,
+            commands: command_tx,
+            width,
+            height,
+        })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Wait for the next capture signal or captured input event.
+    pub async fn next_signal(&mut self) -> Option<CaptureSignal> {
+        self.signals.recv().await
+    }
+
+    /// Release an ongoing capture so the cursor returns to the local screen.
+    pub async fn release(
+        &self,
+        activation_id: Option<u32>,
+        cursor_position: Option<(f64, f64)>,
+    ) -> Result<(), MediaError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(CaptureCommand::Release {
+                activation_id,
+                cursor_position,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                MediaError::InputUnavailable("InputCapture task is not running".to_string())
+            })?;
+        reply_rx.await.map_err(|_| {
+            MediaError::InputUnavailable("InputCapture task stopped before releasing".to_string())
+        })?
+    }
+
+    pub async fn stop(self) {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if self
+            .commands
+            .send(CaptureCommand::Stop { reply: reply_tx })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
+}
+
+async fn prepare_input_capture(edges: &[String]) -> Result<PreparedCapture, MediaError> {
+    let capture = InputCapture::new()
+        .await
+        .map_err(|err| MediaError::InputUnavailable(format!("InputCapture portal: {err}")))?;
+    let (session, capabilities) = capture
+        .create_session(
+            None,
+            CreateSessionOptions::default()
+                .set_capabilities(CaptureCapabilities::KEYBOARD | CaptureCapabilities::POINTER),
+        )
+        .await
+        .map_err(|err| MediaError::InputUnavailable(err.to_string()))?;
+    if !capabilities.contains(CaptureCapabilities::POINTER) {
+        let _ = session.close().await;
+        return Err(MediaError::InputUnavailable(
+            "InputCapture pointer access was denied".to_string(),
+        ));
+    }
+    let session = Arc::new(session);
+
+    let zones = match capture.zones(&session, Default::default()).await {
+        Ok(request) => request
+            .response()
+            .map_err(|err| MediaError::InputUnavailable(err.to_string())),
+        Err(err) => Err(MediaError::InputUnavailable(err.to_string())),
+    };
+    let zones = match zones {
+        Ok(zones) => zones,
+        Err(err) => {
+            let _ = session.close().await;
+            return Err(err);
+        }
+    };
+    if zones.regions().is_empty() {
+        let _ = session.close().await;
+        return Err(MediaError::InputUnavailable(
+            "InputCapture portal reported no screen regions".to_string(),
+        ));
+    }
+
+    let mut barriers = Vec::new();
+    let mut barrier_edges = HashMap::new();
+    let mut next_id: u32 = 1;
+    let mut width: u32 = 0;
+    let mut height: u32 = 0;
+    for edge in edges {
+        for region in zones.regions() {
+            let position = match barrier_position(edge, *region) {
+                Ok(position) => position,
+                Err(err) => {
+                    let _ = session.close().await;
+                    return Err(err);
+                }
+            };
+            let Some(barrier_id) = BarrierID::new(next_id) else {
+                let _ = session.close().await;
+                return Err(MediaError::InputUnavailable(
+                    "exhausted barrier ids".to_string(),
+                ));
+            };
+            barriers.push(Barrier::new(barrier_id, position));
+            barrier_edges.insert(next_id, edge.clone());
+            let Some(following_id) = next_id.checked_add(1) else {
+                let _ = session.close().await;
+                return Err(MediaError::InputUnavailable(
+                    "exhausted barrier ids".to_string(),
+                ));
+            };
+            next_id = following_id;
+            let right = (i64::from(region.x_offset()) + i64::from(region.width())).max(0);
+            let bottom = (i64::from(region.y_offset()) + i64::from(region.height())).max(0);
+            width = width.max(u32::try_from(right).unwrap_or(u32::MAX));
+            height = height.max(u32::try_from(bottom).unwrap_or(u32::MAX));
+        }
+    }
+    let barriers_response = match capture
+        .set_pointer_barriers(&session, &barriers, zones.zone_set(), Default::default())
+        .await
+    {
+        Ok(request) => request
+            .response()
+            .map_err(|err| MediaError::InputUnavailable(err.to_string())),
+        Err(err) => Err(MediaError::InputUnavailable(err.to_string())),
+    };
+    let barriers_response = match barriers_response {
+        Ok(response) => response,
+        Err(err) => {
+            let _ = session.close().await;
+            return Err(err);
+        }
+    };
+    if !barriers_response.failed_barriers().is_empty() {
+        let failed = barriers_response.failed_barriers().to_vec();
+        let _ = session.close().await;
+        return Err(MediaError::InputUnavailable(format!(
+            "portal rejected pointer barriers {failed:?}"
+        )));
+    }
+
+    let fd: OwnedFd = match capture.connect_to_eis(&session, Default::default()).await {
+        Ok(fd) => fd,
+        Err(err) => {
+            let _ = session.close().await;
+            return Err(MediaError::InputUnavailable(err.to_string()));
+        }
+    };
+    let stream = UnixStream::from(fd);
+    if let Err(err) = stream.set_nonblocking(true) {
+        let _ = session.close().await;
+        return Err(MediaError::Io(err));
+    }
+    let context = match ei::Context::new(stream) {
+        Ok(context) => context,
+        Err(err) => {
+            let _ = session.close().await;
+            return Err(MediaError::InputUnavailable(format!("EIS context: {err}")));
+        }
+    };
+    let _ = context.flush();
+    let (connection, events) = match context
+        .handshake_tokio("bridgeway", ei::handshake::ContextType::Receiver)
+        .await
+    {
+        Ok(handshake) => handshake,
+        Err(err) => {
+            let _ = session.close().await;
+            return Err(MediaError::InputUnavailable(format!(
+                "EIS handshake: {err}"
+            )));
+        }
+    };
+    let only_edge = if edges.len() == 1 {
+        edges.first().cloned()
+    } else {
+        None
+    };
+    Ok(PreparedCapture {
+        capture,
+        session,
+        context,
+        _connection: connection,
+        events,
+        barrier_edges,
+        only_edge,
+        width: width.max(1),
+        height: height.max(1),
+    })
+}
+
+async fn run_input_capture(
+    edges: Vec<String>,
+    mut commands: tokio::sync::mpsc::Receiver<CaptureCommand>,
+    signals: tokio::sync::mpsc::Sender<CaptureSignal>,
+    setup: tokio::sync::oneshot::Sender<Result<(u32, u32), MediaError>>,
+) {
+    let mut prepared = match prepare_input_capture(&edges).await {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            let _ = setup.send(Err(err));
+            return;
+        }
+    };
+    let mut activated = match prepared.capture.receive_activated().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = setup.send(Err(MediaError::InputUnavailable(err.to_string())));
+            let _ = prepared.session.close().await;
+            return;
+        }
+    };
+    let mut deactivated = match prepared.capture.receive_deactivated().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = setup.send(Err(MediaError::InputUnavailable(err.to_string())));
+            let _ = prepared.session.close().await;
+            return;
+        }
+    };
+    if let Err(err) = prepared
+        .capture
+        .enable(&prepared.session, Default::default())
+        .await
+    {
+        let _ = setup.send(Err(MediaError::InputUnavailable(err.to_string())));
+        let _ = prepared.session.close().await;
+        return;
+    }
+    if setup.send(Ok((prepared.width, prepared.height))).is_err() {
+        let _ = prepared
+            .capture
+            .disable(&prepared.session, Default::default())
+            .await;
+        let _ = prepared.session.close().await;
+        return;
+    }
+
+    let mut scroll_acc = (0.0f32, 0.0f32);
+    let mut pending: VecDeque<CaptureSignal> = VecDeque::new();
+    let mut stop_reply: Option<tokio::sync::oneshot::Sender<()>> = None;
+    'events: loop {
+        if let Some(signal) = pending.pop_front() {
+            if signals.send(signal).await.is_err() {
+                break 'events;
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            command = commands.recv() => {
+                match command {
+                    Some(CaptureCommand::Release { activation_id, cursor_position, reply }) => {
+                        let result = prepared
+                            .capture
+                            .release(
+                                &prepared.session,
+                                ReleaseOptions::default()
+                                    .set_activation_id(activation_id)
+                                    .set_cursor_position(cursor_position),
+                            )
+                            .await
+                            .map_err(|err| MediaError::InputUnavailable(err.to_string()));
+                        let _ = reply.send(result);
+                    }
+                    Some(CaptureCommand::Stop { reply }) => {
+                        stop_reply = Some(reply);
+                        break 'events;
+                    }
+                    None => break 'events,
+                }
+            }
+            activated_signal = activated.next() => {
+                let Some(activated_signal) = activated_signal else {
+                    let _ = signals.send(CaptureSignal::Disconnected).await;
+                    break 'events;
+                };
+                let barrier_id = match activated_signal.barrier_id() {
+                    Some(ActivatedBarrier::Barrier(id)) => Some(id.get()),
+                    Some(ActivatedBarrier::UnknownBarrier) | None => None,
+                };
+                let edge = barrier_id
+                    .and_then(|id| prepared.barrier_edges.get(&id).cloned())
+                    .or_else(|| prepared.only_edge.clone());
+                let signal = CaptureSignal::Activated {
+                    activation_id: activated_signal.activation_id(),
+                    barrier_id,
+                    edge,
+                    cursor_position: activated_signal.cursor_position(),
+                };
+                if signals.send(signal).await.is_err() {
+                    break 'events;
+                }
+            }
+            deactivated_signal = deactivated.next() => {
+                let Some(deactivated_signal) = deactivated_signal else {
+                    let _ = signals.send(CaptureSignal::Disconnected).await;
+                    break 'events;
+                };
+                if signals
+                    .send(CaptureSignal::Deactivated {
+                        activation_id: deactivated_signal.activation_id(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break 'events;
+                }
+            }
+            event = prepared.events.next() => {
+                match event {
+                    Some(Ok(event)) => {
+                        let mut converted = Vec::new();
+                        convert_ei_event(
+                            event,
+                            &prepared.context,
+                            &mut scroll_acc,
+                            &mut converted,
+                        );
+                        for signal in converted {
+                            pending.push_back(signal);
+                        }
+                    }
+                    Some(Err(err)) => {
+                        tracing::warn!("EIS event stream failed: {err}");
+                        let _ = signals.send(CaptureSignal::Disconnected).await;
+                        break 'events;
+                    }
+                    None => {
+                        let _ = signals.send(CaptureSignal::Disconnected).await;
+                        break 'events;
+                    }
+                }
+            }
+        }
+    }
+    let _ = prepared
+        .capture
+        .disable(&prepared.session, Default::default())
+        .await;
+    let _ = prepared.session.close().await;
+    if let Some(reply) = stop_reply {
+        let _ = reply.send(());
+    }
+}
+
+fn convert_ei_event(
+    event: EiEvent,
+    context: &ei::Context,
+    scroll_acc: &mut (f32, f32),
+    out: &mut Vec<CaptureSignal>,
+) {
+    match event {
+        EiEvent::SeatAdded(seat) => {
+            seat.seat.bind_capabilities(
+                DeviceCapability::Pointer
+                    | DeviceCapability::Scroll
+                    | DeviceCapability::Button
+                    | DeviceCapability::Keyboard,
+            );
+            if let Err(err) = context.flush() {
+                tracing::warn!("failed to flush EIS seat capabilities: {err}");
+            }
+        }
+        EiEvent::PointerMotion(motion) => {
+            out.push(CaptureSignal::Input(CaptureInput::PointerMotion {
+                dx: motion.dx,
+                dy: motion.dy,
+            }))
+        }
+        EiEvent::Button(button) => out.push(CaptureSignal::Input(CaptureInput::Button {
+            button: button.button,
+            pressed: matches!(button.state, ei::button::ButtonState::Press),
+        })),
+        EiEvent::KeyboardKey(key) => out.push(CaptureSignal::Input(CaptureInput::Key {
+            keycode: key.key,
+            pressed: matches!(key.state, ei::keyboard::KeyState::Press),
+        })),
+        EiEvent::ScrollDiscrete(scroll) => {
+            if scroll.discrete_dy != 0 {
+                out.push(CaptureSignal::Input(CaptureInput::Axis {
+                    vertical: true,
+                    steps: scroll.discrete_dy.clamp(-64, 64),
+                }));
+            }
+            if scroll.discrete_dx != 0 {
+                out.push(CaptureSignal::Input(CaptureInput::Axis {
+                    vertical: false,
+                    steps: scroll.discrete_dx.clamp(-64, 64),
+                }));
+            }
+        }
+        EiEvent::ScrollDelta(delta) => {
+            scroll_acc.0 += delta.dx;
+            scroll_acc.1 += delta.dy;
+            let steps_x = scroll_acc.0.trunc();
+            let steps_y = scroll_acc.1.trunc();
+            scroll_acc.0 -= steps_x;
+            scroll_acc.1 -= steps_y;
+            if steps_y != 0.0 {
+                out.push(CaptureSignal::Input(CaptureInput::Axis {
+                    vertical: true,
+                    steps: (steps_y as i32).clamp(-64, 64),
+                }));
+            }
+            if steps_x != 0.0 {
+                out.push(CaptureSignal::Input(CaptureInput::Axis {
+                    vertical: false,
+                    steps: (steps_x as i32).clamp(-64, 64),
+                }));
+            }
+        }
+        EiEvent::Disconnected(_) => out.push(CaptureSignal::Disconnected),
+        EiEvent::Frame(_)
+        | EiEvent::SeatRemoved(_)
+        | EiEvent::DeviceAdded(_)
+        | EiEvent::DeviceRemoved(_)
+        | EiEvent::DevicePaused(_)
+        | EiEvent::DeviceResumed(_)
+        | EiEvent::KeyboardModifiers(_)
+        | EiEvent::DeviceStartEmulating(_)
+        | EiEvent::DeviceStopEmulating(_)
+        | EiEvent::PointerMotionAbsolute(_)
+        | EiEvent::ScrollStop(_)
+        | EiEvent::ScrollCancel(_)
+        | EiEvent::TouchDown(_)
+        | EiEvent::TouchUp(_)
+        | EiEvent::TouchMotion(_)
+        | EiEvent::TouchCancel(_)
+        | EiEvent::TextKeysym(_)
+        | EiEvent::TextUtf8(_) => {}
+    }
+}
+
+fn barrier_position(
+    edge: &str,
+    region: ashpd::desktop::input_capture::Region,
+) -> Result<BarrierPosition, MediaError> {
+    let width = i32::try_from(region.width())
+        .map_err(|_| MediaError::InputUnavailable("invalid screen region width".to_string()))?;
+    let height = i32::try_from(region.height())
+        .map_err(|_| MediaError::InputUnavailable("invalid screen region height".to_string()))?;
+    if width <= 0 || height <= 0 {
+        return Err(MediaError::InputUnavailable(
+            "empty InputCapture screen region".to_string(),
+        ));
+    }
+    let x = region.x_offset();
+    let y = region.y_offset();
+    let position = match edge {
+        "left" => BarrierPosition::new(x, y, x, y + height - 1),
+        "right" => BarrierPosition::new(x + width, y, x + width, y + height - 1),
+        "top" => BarrierPosition::new(x, y, x + width - 1, y),
+        "bottom" => BarrierPosition::new(x, y + height, x + width - 1, y + height),
+        _ => {
+            return Err(MediaError::InputUnavailable(format!(
+                "invalid Universal Control edge {edge:?}"
+            )));
+        }
+    };
+    Ok(position)
 }
 
 enum PortalSession {

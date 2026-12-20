@@ -18,6 +18,7 @@ pub mod capabilities {
     pub const FILE_TRANSFER: u64 = 1 << 1;
     pub const WINDOW_CAST: u64 = 1 << 2;
     pub const INPUT_RELAY: u64 = 1 << 4;
+    pub const INPUT_CONTROL: u64 = 1 << 5;
 }
 
 /// Target uncompressed size of a file-transfer chunk.
@@ -90,6 +91,52 @@ pub enum Frame {
     ClipboardFilesRequest { offer_id: String },
     /// Stop an active or pending cast session.
     CastStop { session_id: String },
+    /// Universal Control: the sender assigned `edge` of its own screens to the
+    /// receiver. `device_id` is the sender's device id.
+    EdgeAssignment { device_id: String, edge: String },
+    /// Universal Control: the sender captured the pointer at its `edge` and
+    /// wants to drive the receiver's pointer.
+    InputHandoff {
+        session_id: String,
+        edge: String,
+        width: u32,
+        height: u32,
+    },
+    /// Receiver answer to [`Frame::InputHandoff`].
+    InputHandoffAck { session_id: String, accepted: bool },
+    /// Universal Control: end an input session (sent by either peer).
+    InputRelease { session_id: String },
+    /// Universal Control: relative pointer motion in logical pixels.
+    PointerMotion {
+        session_id: String,
+        dx: f32,
+        dy: f32,
+    },
+    /// Universal Control: pointer button press (Linux input button code).
+    PointerButton {
+        session_id: String,
+        button: u32,
+        pressed: bool,
+    },
+    /// Universal Control: pointer scroll steps.
+    PointerAxis {
+        session_id: String,
+        axis: PointerAxis,
+        steps: i32,
+    },
+    /// Universal Control: keyboard key press/release (evdev keycode).
+    KeyboardKey {
+        session_id: String,
+        keycode: u32,
+        pressed: bool,
+    },
+}
+
+/// Scroll axis for [`Frame::PointerAxis`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PointerAxis {
+    Vertical,
+    Horizontal,
 }
 
 /// Kind of a cast session.
@@ -361,6 +408,55 @@ mod tests {
         write_frame(&mut a, &header).await.unwrap();
         let decoded: DataStreamHeader = read_frame(&mut b).await.unwrap();
         assert_eq!(decoded, header);
+    }
+
+    #[tokio::test]
+    async fn universal_control_frames_round_trip() {
+        let frames = [
+            Frame::EdgeAssignment {
+                device_id: "dev-a".into(),
+                edge: "right".into(),
+            },
+            Frame::InputHandoff {
+                session_id: "uc-1".into(),
+                edge: "right".into(),
+                width: 1920,
+                height: 1080,
+            },
+            Frame::InputHandoffAck {
+                session_id: "uc-1".into(),
+                accepted: true,
+            },
+            Frame::InputRelease {
+                session_id: "uc-1".into(),
+            },
+            Frame::PointerMotion {
+                session_id: "uc-1".into(),
+                dx: 1.5,
+                dy: -2.25,
+            },
+            Frame::PointerButton {
+                session_id: "uc-1".into(),
+                button: 0x110,
+                pressed: true,
+            },
+            Frame::PointerAxis {
+                session_id: "uc-1".into(),
+                axis: PointerAxis::Vertical,
+                steps: -3,
+            },
+            Frame::KeyboardKey {
+                session_id: "uc-1".into(),
+                keycode: 30,
+                pressed: false,
+            },
+        ];
+        for frame in frames {
+            let (mut writer, mut reader) = duplex(4096);
+            write_frame(&mut writer, &frame).await.unwrap();
+            let decoded: Frame = read_frame(&mut reader).await.unwrap();
+            assert_eq!(decoded, frame);
+        }
     }
 
     #[tokio::test]

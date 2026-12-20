@@ -32,3 +32,6 @@ path = "src/main.rs"
 [[bin]]
 name = "bridgewayctl"
 path = "src/bin/bridgewayctl.rs"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,1127 @@
+//! Daemon-side Universal Control coordinator.
+//!
+//! Local InputCapture barriers detect when the pointer hits a screen edge
+//! assigned to a trusted peer. Capture input is relayed over the QUIC mesh
+//! and injected on the peer through its RemoteDesktop portal.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bridgeway_media::{
+    CaptureInput, CaptureSignal, InputCaptureSource, MediaError, RemoteInputSession,
+};
+use bridgeway_net::{
+    IncomingEdgeAssignment, IncomingInputHandoff, IncomingInputHandoffAnswer, IncomingInputRelay,
+    IncomingInputRelease, InputRelayEvent, Mesh,
+};
+use bridgeway_proto::PointerAxis;
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+
+use crate::edges::assigned_edges_for;
+use crate::{INTERFACE, InputControlStatus, OBJECT_PATH};
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn new_session_id() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("uc-{now:016x}{seq:08x}")
+}
+
+/// Universal Control-related mesh events forwarded from the network task.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UcMeshEvent {
+    EdgeAssignment(IncomingEdgeAssignment),
+    Handoff(IncomingInputHandoff),
+    Answer(IncomingInputHandoffAnswer),
+    Released(IncomingInputRelease),
+    Relay(IncomingInputRelay),
+}
+
+enum UcCommand {
+    EdgesChanged {
+        retry: bool,
+    },
+    PeersChanged,
+    Release {
+        session_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    Mesh(UcMeshEvent),
+    SourceStarted {
+        generation: u64,
+        edges: Vec<String>,
+        result: Result<InputCaptureSource, MediaError>,
+    },
+    SourceSignal {
+        generation: u64,
+        signal: CaptureSignal,
+    },
+    SourceDisconnected {
+        generation: u64,
+    },
+    InjectorStarted(Result<RemoteInputSession, MediaError>),
+}
+
+enum SourceCommand {
+    Release {
+        activation_id: Option<u32>,
+        cursor_position: Option<(f64, f64)>,
+        reply: oneshot::Sender<Result<(), MediaError>>,
+    },
+    Stop {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+struct SourceHandle {
+    commands: mpsc::Sender<SourceCommand>,
+}
+
+impl SourceHandle {
+    async fn release(
+        &self,
+        activation_id: Option<u32>,
+        cursor_position: Option<(f64, f64)>,
+    ) -> Result<(), MediaError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.commands
+            .send(SourceCommand::Release {
+                activation_id,
+                cursor_position,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                MediaError::InputUnavailable("InputCapture task is not running".to_string())
+            })?;
+        reply_rx.await.map_err(|_| {
+            MediaError::InputUnavailable("InputCapture task stopped before releasing".to_string())
+        })?
+    }
+
+    async fn stop(self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .commands
+            .send(SourceCommand::Stop { reply: reply_tx })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
+}
+
+struct OutgoingSession {
+    session_id: String,
+    peer_id: String,
+    edge: String,
+    activation_id: Option<u32>,
+    /// Cursor position passed to the portal when releasing capture (just
+    /// inside the local screen edge).
+    release_cursor: Option<(f64, f64)>,
+    accepted: bool,
+}
+
+struct IncomingSession {
+    session_id: String,
+    peer_id: String,
+    edge: String,
+    buttons_pressed: HashSet<u32>,
+    keys_pressed: HashSet<u32>,
+}
+
+struct PendingIncoming {
+    from_device: String,
+    session_id: String,
+    edge: String,
+}
+
+/// Shared handle for D-Bus methods and the daemon mesh-event task.
+#[derive(Clone)]
+pub struct InputControlManager {
+    commands: mpsc::Sender<UcCommand>,
+    status: Arc<RwLock<InputControlStatus>>,
+}
+
+impl InputControlManager {
+    pub fn start(
+        mesh: Arc<Mesh>,
+        edges: Arc<Mutex<HashMap<String, String>>>,
+        bus: Arc<OnceLock<zbus::Connection>>,
+    ) -> Self {
+        let (commands, commands_rx) = mpsc::channel(256);
+        let status = Arc::new(RwLock::new(InputControlStatus::idle()));
+        let coordinator = Coordinator {
+            mesh,
+            edges,
+            bus,
+            status: status.clone(),
+            commands_tx: commands.clone(),
+            commands_rx,
+            generation: 0,
+            source: None,
+            configured_edges: Vec::new(),
+            source_starting: false,
+            source_unavailable: None,
+            source_dims: (0, 0),
+            outgoing: None,
+            incoming: None,
+            pending_incoming: None,
+            injector: None,
+            injector_starting: false,
+            injection_error: None,
+        };
+        tokio::spawn(coordinator.run());
+        Self { commands, status }
+    }
+
+    pub async fn status(&self) -> InputControlStatus {
+        self.status.read().await.clone()
+    }
+
+    pub async fn edges_changed(&self) {
+        let _ = self
+            .commands
+            .send(UcCommand::EdgesChanged { retry: true })
+            .await;
+    }
+
+    pub async fn peers_changed(&self) {
+        let _ = self.commands.send(UcCommand::PeersChanged).await;
+    }
+
+    pub async fn forward_mesh_event(&self, event: UcMeshEvent) {
+        let _ = self.commands.send(UcCommand::Mesh(event)).await;
+    }
+
+    pub async fn release_session(&self, session_id: &str) -> bool {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .commands
+            .send(UcCommand::Release {
+                session_id: session_id.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.await.unwrap_or(false)
+    }
+}
+
+struct Coordinator {
+    mesh: Arc<Mesh>,
+    edges: Arc<Mutex<HashMap<String, String>>>,
+    bus: Arc<OnceLock<zbus::Connection>>,
+    status: Arc<RwLock<InputControlStatus>>,
+    commands_tx: mpsc::Sender<UcCommand>,
+    commands_rx: mpsc::Receiver<UcCommand>,
+    generation: u64,
+    source: Option<SourceHandle>,
+    configured_edges: Vec<String>,
+    source_starting: bool,
+    source_unavailable: Option<String>,
+    source_dims: (u32, u32),
+    outgoing: Option<OutgoingSession>,
+    incoming: Option<IncomingSession>,
+    pending_incoming: Option<PendingIncoming>,
+    injector: Option<RemoteInputSession>,
+    injector_starting: bool,
+    injection_error: Option<String>,
+}
+
+impl Coordinator {
+    async fn run(mut self) {
+        while let Some(command) = self.commands_rx.recv().await {
+            match command {
+                UcCommand::EdgesChanged { retry } => self.refresh_edges(retry).await,
+                UcCommand::PeersChanged => self.refresh_edges(false).await,
+                UcCommand::Release { session_id, reply } => {
+                    let released = self.release_session(&session_id).await;
+                    let _ = reply.send(released);
+                }
+                UcCommand::Mesh(event) => self.handle_mesh_event(event).await,
+                UcCommand::SourceStarted {
+                    generation,
+                    edges,
+                    result,
+                } => self.handle_source_started(generation, edges, result).await,
+                UcCommand::SourceSignal { generation, signal } => {
+                    self.handle_source_signal(generation, signal).await
+                }
+                UcCommand::SourceDisconnected { generation } => {
+                    if generation == self.generation {
+                        self.handle_source_disconnected().await;
+                    }
+                }
+                UcCommand::InjectorStarted(result) => self.handle_injector_started(result).await,
+            }
+        }
+        if let Some(source) = self.source.take() {
+            source.stop().await;
+        }
+        if let Some(injector) = self.injector.take() {
+            let _ = injector.stop().await;
+        }
+    }
+
+    fn derive_status(&self) -> InputControlStatus {
+        if let Some(incoming) = &self.incoming {
+            return InputControlStatus {
+                state: "incoming".to_string(),
+                peer: incoming.peer_id.clone(),
+                edge: incoming.edge.clone(),
+                session_id: incoming.session_id.clone(),
+                detail: "receiving remote input".to_string(),
+            };
+        }
+        if let Some(pending) = &self.pending_incoming {
+            return InputControlStatus {
+                state: "incoming".to_string(),
+                peer: pending.from_device.clone(),
+                edge: pending.edge.clone(),
+                session_id: pending.session_id.clone(),
+                detail: if self.injector_starting {
+                    "requesting input injection permission".to_string()
+                } else {
+                    "preparing input injection".to_string()
+                },
+            };
+        }
+        if let Some(outgoing) = &self.outgoing {
+            return InputControlStatus {
+                state: if outgoing.accepted {
+                    "active".to_string()
+                } else {
+                    "waiting".to_string()
+                },
+                peer: outgoing.peer_id.clone(),
+                edge: outgoing.edge.clone(),
+                session_id: outgoing.session_id.clone(),
+                detail: if outgoing.accepted {
+                    "relaying local input".to_string()
+                } else {
+                    "waiting for peer to accept input handoff".to_string()
+                },
+            };
+        }
+        if let Some(err) = &self.injection_error {
+            return InputControlStatus {
+                state: "unavailable".to_string(),
+                peer: String::new(),
+                edge: self.configured_edges.join(","),
+                session_id: String::new(),
+                detail: format!("input injection: {err}"),
+            };
+        }
+        if let Some(err) = &self.source_unavailable {
+            return InputControlStatus {
+                state: "unavailable".to_string(),
+                peer: String::new(),
+                edge: self.configured_edges.join(","),
+                session_id: String::new(),
+                detail: err.clone(),
+            };
+        }
+        if self.source_starting {
+            return InputControlStatus {
+                state: "starting".to_string(),
+                peer: String::new(),
+                edge: self.configured_edges.join(","),
+                session_id: String::new(),
+                detail: "setting up input capture".to_string(),
+            };
+        }
+        InputControlStatus::idle()
+    }
+
+    async fn sync_status(&self) {
+        let next = self.derive_status();
+        {
+            let current = self.status.read().await;
+            if *current == next {
+                return;
+            }
+        }
+        *self.status.write().await = next.clone();
+        if let Some(bus) = self.bus.get() {
+            if let Err(err) = bus
+                .emit_signal(
+                    None::<&str>,
+                    OBJECT_PATH,
+                    INTERFACE,
+                    "InputControlChanged",
+                    &(
+                        next.state.clone(),
+                        next.peer.clone(),
+                        next.edge.clone(),
+                        next.session_id.clone(),
+                        next.detail.clone(),
+                    ),
+                )
+                .await
+            {
+                tracing::warn!("failed to emit InputControlChanged: {err}");
+            }
+        }
+    }
+
+    async fn refresh_edges(&mut self, retry_unavailable: bool) {
+        let online_peers: HashSet<String> = self
+            .mesh
+            .peers()
+            .await
+            .into_iter()
+            .filter(|peer| peer.online)
+            .map(|peer| peer.device_id)
+            .collect();
+        let desired = {
+            let edges = self.edges.lock().await;
+            assigned_edges_for(&edges, &online_peers)
+        };
+        if desired == self.configured_edges
+            && !(retry_unavailable && self.source_unavailable.is_some())
+        {
+            return;
+        }
+        self.configured_edges = desired.clone();
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.source_starting = false;
+        self.source_unavailable = None;
+        if let Some(source) = self.source.take() {
+            source.stop().await;
+        }
+        if let Some(outgoing) = self.outgoing.take() {
+            let _ = self
+                .mesh
+                .send_input_release(&outgoing.peer_id, &outgoing.session_id)
+                .await;
+        }
+        if desired.is_empty() {
+            tracing::info!("Universal Control: no screen edges assigned; capture stopped");
+            self.sync_status().await;
+            return;
+        }
+        self.source_starting = true;
+        self.sync_status().await;
+        let commands_tx = self.commands_tx.clone();
+        let task_edges = desired.clone();
+        tokio::spawn(async move {
+            let result = InputCaptureSource::start(&task_edges).await;
+            let _ = commands_tx
+                .send(UcCommand::SourceStarted {
+                    generation,
+                    edges: task_edges,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    async fn handle_source_started(
+        &mut self,
+        generation: u64,
+        edges: Vec<String>,
+        result: Result<InputCaptureSource, MediaError>,
+    ) {
+        if generation != self.generation {
+            if let Ok(source) = result {
+                source.stop().await;
+            }
+            return;
+        }
+        self.source_starting = false;
+        match result {
+            Ok(source) => {
+                let (width, height) = source.dimensions();
+                self.source_dims = (width, height);
+                self.source = Some(spawn_source(source, generation, self.commands_tx.clone()));
+                self.source_unavailable = None;
+                tracing::info!(
+                    "Universal Control input capture ready on edges {edges:?} ({width}x{height})"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Universal Control input capture unavailable on edges {edges:?}: {err}"
+                );
+                self.source = None;
+                self.source_unavailable = Some(err.to_string());
+            }
+        }
+        self.sync_status().await;
+    }
+
+    async fn handle_source_signal(&mut self, generation: u64, signal: CaptureSignal) {
+        if generation != self.generation {
+            return;
+        }
+        match signal {
+            CaptureSignal::Activated {
+                activation_id,
+                barrier_id,
+                edge,
+                cursor_position,
+            } => {
+                let Some(edge) = edge else {
+                    tracing::warn!(
+                        "Universal Control: capture activated on unknown barrier {barrier_id:?}"
+                    );
+                    self.release_source(
+                        activation_id,
+                        release_cursor_position(cursor_position, None),
+                    )
+                    .await;
+                    return;
+                };
+                if self.outgoing.is_some() {
+                    tracing::warn!(
+                        "Universal Control: ignoring capture activation on {edge} while a handoff is already active"
+                    );
+                    self.release_source(
+                        activation_id,
+                        release_cursor_position(cursor_position, Some(edge.as_str())),
+                    )
+                    .await;
+                    return;
+                }
+                let online_peers: HashSet<String> = self
+                    .mesh
+                    .peers()
+                    .await
+                    .into_iter()
+                    .filter(|peer| peer.online)
+                    .map(|peer| peer.device_id)
+                    .collect();
+                let peer = {
+                    let edges = self.edges.lock().await;
+                    let mut peers: Vec<String> = edges
+                        .iter()
+                        .filter(|(device_id, assigned)| {
+                            assigned.as_str() == edge.as_str() && online_peers.contains(*device_id)
+                        })
+                        .map(|(device_id, _)| device_id.clone())
+                        .collect();
+                    peers.sort();
+                    peers.into_iter().next()
+                };
+                let release_cursor = release_cursor_position(cursor_position, Some(edge.as_str()));
+                let Some(peer) = peer else {
+                    tracing::warn!(
+                        "Universal Control: capture activated on {edge} but no peer is assigned there"
+                    );
+                    self.release_source(activation_id, release_cursor).await;
+                    return;
+                };
+                let session_id = new_session_id();
+                let (width, height) = self.source_dims;
+                match self
+                    .mesh
+                    .offer_input_handoff(&peer, session_id.clone(), &edge, width, height)
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::info!(
+                            "Universal Control: captured {edge} edge; offered handoff {session_id} to {peer}"
+                        );
+                        self.outgoing = Some(OutgoingSession {
+                            session_id,
+                            peer_id: peer,
+                            edge,
+                            activation_id,
+                            release_cursor,
+                            accepted: false,
+                        });
+                        self.sync_status().await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Universal Control: cannot offer handoff to {peer} on {edge}: {err}"
+                        );
+                        self.release_source(activation_id, release_cursor).await;
+                    }
+                }
+            }
+            CaptureSignal::Deactivated { activation_id } => {
+                if let Some(outgoing) = self.outgoing.take() {
+                    if activation_id.is_none()
+                        || outgoing.activation_id.is_none()
+                        || activation_id == outgoing.activation_id
+                    {
+                        let _ = self
+                            .mesh
+                            .send_input_release(&outgoing.peer_id, &outgoing.session_id)
+                            .await;
+                        tracing::info!(
+                            "Universal Control: capture deactivated; released handoff {}",
+                            outgoing.session_id
+                        );
+                        self.sync_status().await;
+                    } else {
+                        self.outgoing = Some(outgoing);
+                    }
+                }
+            }
+            CaptureSignal::Input(input) => self.relay_captured_input(input).await,
+            CaptureSignal::Disconnected => self.handle_source_disconnected().await,
+        }
+    }
+
+    async fn relay_captured_input(&mut self, input: CaptureInput) {
+        let Some(outgoing) = self.outgoing.as_ref() else {
+            return;
+        };
+        if !outgoing.accepted {
+            return;
+        }
+        let peer_id = outgoing.peer_id.clone();
+        let session_id = outgoing.session_id.clone();
+        let Some(event) = capture_input_to_relay(input) else {
+            return;
+        };
+        if let Err(err) = self
+            .mesh
+            .send_input_relay(&peer_id, &session_id, event)
+            .await
+        {
+            tracing::warn!(
+                "Universal Control: failed to relay input to {peer_id} for {session_id}: {err}"
+            );
+            if let Some(outgoing) = self.outgoing.take() {
+                let _ = self
+                    .mesh
+                    .send_input_release(&outgoing.peer_id, &outgoing.session_id)
+                    .await;
+                self.release_source(outgoing.activation_id, outgoing.release_cursor)
+                    .await;
+                self.sync_status().await;
+            }
+        }
+    }
+
+    async fn handle_source_disconnected(&mut self) {
+        if let Some(outgoing) = self.outgoing.take() {
+            let _ = self
+                .mesh
+                .send_input_release(&outgoing.peer_id, &outgoing.session_id)
+                .await;
+        }
+        self.source = None;
+        self.source_starting = false;
+        self.source_unavailable = Some("input capture disconnected".to_string());
+        self.generation = self.generation.wrapping_add(1);
+        self.sync_status().await;
+    }
+
+    async fn release_source(
+        &self,
+        activation_id: Option<u32>,
+        cursor_position: Option<(f64, f64)>,
+    ) {
+        if let Some(source) = &self.source {
+            if let Err(err) = source.release(activation_id, cursor_position).await {
+                tracing::warn!("Universal Control: failed to release input capture: {err}");
+            }
+        }
+    }
+
+    async fn handle_mesh_event(&mut self, event: UcMeshEvent) {
+        match event {
+            UcMeshEvent::EdgeAssignment(assignment) => {
+                tracing::info!(
+                    "peer {} assigned its {} screen edge to this device for Universal Control",
+                    assignment.from_device,
+                    assignment.edge
+                );
+            }
+            UcMeshEvent::Handoff(handoff) => self.handle_incoming_handoff(handoff).await,
+            UcMeshEvent::Answer(answer) => self.handle_handoff_answer(answer).await,
+            UcMeshEvent::Released(release) => self.handle_peer_release(release).await,
+            UcMeshEvent::Relay(relay) => self.handle_relay(relay).await,
+        }
+    }
+
+    async fn handle_incoming_handoff(&mut self, handoff: IncomingInputHandoff) {
+        let busy = self.incoming.is_some()
+            || self.pending_incoming.is_some()
+            || self.injector_starting
+            || self.outgoing.is_some();
+        if busy {
+            tracing::warn!(
+                "Universal Control: rejecting handoff {} from {} (already handling input)",
+                handoff.session_id,
+                handoff.from_device
+            );
+            let _ = self
+                .mesh
+                .answer_input_handoff(&handoff.from_device, &handoff.session_id, false)
+                .await;
+            return;
+        }
+        if self.injector.is_some() {
+            self.accept_incoming(&handoff.from_device, &handoff.session_id, &handoff.edge)
+                .await;
+            self.sync_status().await;
+            return;
+        }
+        tracing::info!(
+            "Universal Control: preparing input injection for handoff {} from {} (edge {})",
+            handoff.session_id,
+            handoff.from_device,
+            handoff.edge
+        );
+        self.pending_incoming = Some(PendingIncoming {
+            from_device: handoff.from_device,
+            session_id: handoff.session_id,
+            edge: handoff.edge,
+        });
+        self.injector_starting = true;
+        let commands_tx = self.commands_tx.clone();
+        tokio::spawn(async move {
+            let result = RemoteInputSession::start_injector().await;
+            let _ = commands_tx.send(UcCommand::InjectorStarted(result)).await;
+        });
+        self.sync_status().await;
+    }
+
+    async fn accept_incoming(&mut self, peer_id: &str, session_id: &str, edge: &str) {
+        match self
+            .mesh
+            .answer_input_handoff(peer_id, session_id, true)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    "Universal Control: accepted handoff {session_id} from {peer_id} (edge {edge})"
+                );
+                self.incoming = Some(IncomingSession {
+                    session_id: session_id.to_string(),
+                    peer_id: peer_id.to_string(),
+                    edge: edge.to_string(),
+                    buttons_pressed: HashSet::new(),
+                    keys_pressed: HashSet::new(),
+                });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Universal Control: failed to accept handoff {session_id} from {peer_id}: {err}"
+                );
+            }
+        }
+    }
+
+    async fn handle_injector_started(&mut self, result: Result<RemoteInputSession, MediaError>) {
+        self.injector_starting = false;
+        match result {
+            Ok(injector) => {
+                self.injector = Some(injector);
+                self.injection_error = None;
+                if let Some(pending) = self.pending_incoming.take() {
+                    self.accept_incoming(&pending.from_device, &pending.session_id, &pending.edge)
+                        .await;
+                }
+            }
+            Err(err) => {
+                tracing::warn!("Universal Control: input injection unavailable: {err}");
+                self.injection_error = Some(err.to_string());
+                if let Some(pending) = self.pending_incoming.take() {
+                    let _ = self
+                        .mesh
+                        .answer_input_handoff(&pending.from_device, &pending.session_id, false)
+                        .await;
+                }
+            }
+        }
+        self.sync_status().await;
+    }
+
+    async fn handle_handoff_answer(&mut self, answer: IncomingInputHandoffAnswer) {
+        let matches = self.outgoing.as_ref().is_some_and(|outgoing| {
+            outgoing.peer_id == answer.from_device && outgoing.session_id == answer.session_id
+        });
+        if !matches {
+            return;
+        }
+        if answer.accepted {
+            if let Some(outgoing) = self.outgoing.as_mut() {
+                outgoing.accepted = true;
+            }
+            tracing::info!(
+                "Universal Control: peer {} accepted handoff {}",
+                answer.from_device,
+                answer.session_id
+            );
+            self.sync_status().await;
+        } else if let Some(outgoing) = self.outgoing.take() {
+            tracing::info!(
+                "Universal Control: peer {} rejected handoff {}; releasing capture",
+                answer.from_device,
+                answer.session_id
+            );
+            self.release_source(outgoing.activation_id, outgoing.release_cursor)
+                .await;
+            self.sync_status().await;
+        }
+    }
+
+    async fn handle_peer_release(&mut self, release: IncomingInputRelease) {
+        if let Some(outgoing) = self.outgoing.as_ref() {
+            if outgoing.peer_id == release.from_device && outgoing.session_id == release.session_id
+            {
+                let outgoing = self.outgoing.take().expect("checked above");
+                tracing::info!(
+                    "Universal Control: peer {} released handoff {}",
+                    release.from_device,
+                    release.session_id
+                );
+                self.release_source(outgoing.activation_id, outgoing.release_cursor)
+                    .await;
+                self.sync_status().await;
+                return;
+            }
+        }
+        if let Some(pending) = self.pending_incoming.as_ref() {
+            if pending.from_device == release.from_device
+                && pending.session_id == release.session_id
+            {
+                self.pending_incoming = None;
+                tracing::info!(
+                    "Universal Control: peer {} cancelled pending handoff {}",
+                    release.from_device,
+                    release.session_id
+                );
+                self.sync_status().await;
+                return;
+            }
+        }
+        if let Some(incoming) = self.incoming.as_ref() {
+            if incoming.peer_id == release.from_device && incoming.session_id == release.session_id
+            {
+                let incoming = self.incoming.take().expect("checked above");
+                tracing::info!(
+                    "Universal Control: peer {} released input session {}",
+                    release.from_device,
+                    release.session_id
+                );
+                self.release_pressed_input(incoming).await;
+                self.sync_status().await;
+            }
+        }
+    }
+
+    async fn handle_relay(&mut self, relay: IncomingInputRelay) {
+        let active = self.incoming.as_ref().is_some_and(|incoming| {
+            incoming.peer_id == relay.from_device && incoming.session_id == relay.session_id
+        });
+        if !active {
+            return;
+        }
+        match &relay.event {
+            InputRelayEvent::Button { button, pressed } => {
+                if let Some(incoming) = self.incoming.as_mut() {
+                    if *pressed {
+                        incoming.buttons_pressed.insert(*button);
+                    } else {
+                        incoming.buttons_pressed.remove(button);
+                    }
+                }
+            }
+            InputRelayEvent::Key { keycode, pressed } => {
+                if let Some(incoming) = self.incoming.as_mut() {
+                    if *pressed {
+                        incoming.keys_pressed.insert(*keycode);
+                    } else {
+                        incoming.keys_pressed.remove(keycode);
+                    }
+                }
+            }
+            InputRelayEvent::Motion { .. } | InputRelayEvent::Axis { .. } => {}
+        }
+        let result = {
+            let Some(injector) = self.injector.as_mut() else {
+                return;
+            };
+            match relay.event {
+                InputRelayEvent::Motion { dx, dy } => injector.inject_motion_delta(dx, dy).await,
+                InputRelayEvent::Button { button, pressed } => {
+                    injector.inject_button(button, pressed).await
+                }
+                InputRelayEvent::Axis { axis, steps } => {
+                    injector
+                        .inject_axis_discrete(axis == PointerAxis::Vertical, steps)
+                        .await
+                }
+                InputRelayEvent::Key { keycode, pressed } => {
+                    injector.inject_keycode(keycode, pressed).await
+                }
+            }
+        };
+        if let Err(err) = result {
+            tracing::warn!(
+                "Universal Control: input injection failed for session {} from {}: {err}",
+                relay.session_id,
+                relay.from_device
+            );
+            let _ = self
+                .mesh
+                .send_input_release(&relay.from_device, &relay.session_id)
+                .await;
+            if let Some(incoming) = self.incoming.take() {
+                self.release_pressed_input(incoming).await;
+            }
+            self.sync_status().await;
+        }
+    }
+
+    async fn release_session(&mut self, session_id: &str) -> bool {
+        let matches = |candidate: &str| session_id.is_empty() || session_id == candidate;
+        if let Some(outgoing) = self.outgoing.as_ref() {
+            if matches(&outgoing.session_id) {
+                let outgoing = self.outgoing.take().expect("checked above");
+                let _ = self
+                    .mesh
+                    .send_input_release(&outgoing.peer_id, &outgoing.session_id)
+                    .await;
+                self.release_source(outgoing.activation_id, outgoing.release_cursor)
+                    .await;
+                tracing::info!(
+                    "Universal Control: released outgoing session {}",
+                    outgoing.session_id
+                );
+                self.sync_status().await;
+                return true;
+            }
+        }
+        if let Some(pending) = self.pending_incoming.as_ref() {
+            if matches(&pending.session_id) {
+                let pending = self.pending_incoming.take().expect("checked above");
+                let _ = self
+                    .mesh
+                    .send_input_release(&pending.from_device, &pending.session_id)
+                    .await;
+                self.sync_status().await;
+                return true;
+            }
+        }
+        if let Some(incoming) = self.incoming.as_ref() {
+            if matches(&incoming.session_id) {
+                let incoming = self.incoming.take().expect("checked above");
+                let _ = self
+                    .mesh
+                    .send_input_release(&incoming.peer_id, &incoming.session_id)
+                    .await;
+                tracing::info!(
+                    "Universal Control: released incoming session {}",
+                    incoming.session_id
+                );
+                self.release_pressed_input(incoming).await;
+                self.sync_status().await;
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn release_pressed_input(&mut self, incoming: IncomingSession) {
+        let Some(injector) = self.injector.as_mut() else {
+            return;
+        };
+        let mut keys: Vec<u32> = incoming.keys_pressed.into_iter().collect();
+        keys.sort_unstable();
+        for keycode in keys {
+            if let Err(err) = injector.inject_keycode(keycode, false).await {
+                tracing::debug!("Universal Control: failed to release key {keycode}: {err}");
+            }
+        }
+        let mut buttons: Vec<u32> = incoming.buttons_pressed.into_iter().collect();
+        buttons.sort_unstable();
+        for button in buttons {
+            if let Err(err) = injector.inject_button(button, false).await {
+                tracing::debug!("Universal Control: failed to release button {button}: {err}");
+            }
+        }
+    }
+}
+
+fn spawn_source(
+    source: InputCaptureSource,
+    generation: u64,
+    commands_tx: mpsc::Sender<UcCommand>,
+) -> SourceHandle {
+    let (command_tx, mut command_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut source = source;
+        let mut stop_reply = None;
+        loop {
+            tokio::select! {
+                command = command_rx.recv() => {
+                    match command {
+                        Some(SourceCommand::Release { activation_id, cursor_position, reply }) => {
+                            let result = source.release(activation_id, cursor_position).await;
+                            if let Err(err) = &result {
+                                tracing::warn!("Universal Control: portal release failed: {err}");
+                            }
+                            let _ = reply.send(result);
+                        }
+                        Some(SourceCommand::Stop { reply }) => {
+                            stop_reply = Some(reply);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                signal = source.next_signal() => {
+                    match signal {
+                        Some(signal) => {
+                            if commands_tx
+                                .send(UcCommand::SourceSignal { generation, signal })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = commands_tx
+                                .send(UcCommand::SourceDisconnected { generation })
+                                .await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        source.stop().await;
+        if let Some(reply) = stop_reply {
+            let _ = reply.send(());
+        }
+    });
+    SourceHandle {
+        commands: command_tx,
+    }
+}
+
+fn capture_input_to_relay(input: CaptureInput) -> Option<InputRelayEvent> {
+    match input {
+        CaptureInput::PointerMotion { dx, dy } => {
+            if !dx.is_finite() || !dy.is_finite() {
+                return None;
+            }
+            if dx == 0.0 && dy == 0.0 {
+                return None;
+            }
+            let dx = dx.clamp(-20_000.0, 20_000.0);
+            let dy = dy.clamp(-20_000.0, 20_000.0);
+            if dx == 0.0 && dy == 0.0 {
+                return None;
+            }
+            Some(InputRelayEvent::Motion { dx, dy })
+        }
+        CaptureInput::Button { button, pressed } => {
+            Some(InputRelayEvent::Button { button, pressed })
+        }
+        CaptureInput::Axis { vertical, steps } => {
+            if steps == 0 {
+                return None;
+            }
+            Some(InputRelayEvent::Axis {
+                axis: if vertical {
+                    PointerAxis::Vertical
+                } else {
+                    PointerAxis::Horizontal
+                },
+                steps: steps.clamp(-64, 64),
+            })
+        }
+        CaptureInput::Key { keycode, pressed } => Some(InputRelayEvent::Key { keycode, pressed }),
+    }
+}
+
+fn release_cursor_position(
+    cursor_position: Option<(f32, f32)>,
+    edge: Option<&str>,
+) -> Option<(f64, f64)> {
+    let (x, y) = cursor_position?;
+    let (x, y) = (f64::from(x), f64::from(y));
+    Some(match edge {
+        Some("left") => (x + 1.0, y),
+        Some("right") => (x - 1.0, y),
+        Some("top") => (x, y + 1.0),
+        Some("bottom") => (x, y - 1.0),
+        _ => (x, y),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capture_input_to_relay, release_cursor_position};
+    use bridgeway_media::CaptureInput;
+    use bridgeway_net::InputRelayEvent;
+    use bridgeway_proto::PointerAxis;
+
+    #[test]
+    fn maps_capture_input_to_relay_events() {
+        assert!(matches!(
+            capture_input_to_relay(CaptureInput::PointerMotion { dx: 1.5, dy: -2.0 }),
+            Some(InputRelayEvent::Motion { dx, dy }) if dx == 1.5 && dy == -2.0
+        ));
+        assert!(capture_input_to_relay(CaptureInput::PointerMotion { dx: 0.0, dy: 0.0 }).is_none());
+        assert!(
+            capture_input_to_relay(CaptureInput::PointerMotion {
+                dx: f32::NAN,
+                dy: 1.0
+            })
+            .is_none()
+        );
+        assert!(matches!(
+            capture_input_to_relay(CaptureInput::Axis {
+                vertical: false,
+                steps: 2
+            }),
+            Some(InputRelayEvent::Axis {
+                axis: PointerAxis::Horizontal,
+                steps: 2
+            })
+        ));
+        assert!(
+            capture_input_to_relay(CaptureInput::Axis {
+                vertical: true,
+                steps: 0
+            })
+            .is_none()
+        );
+        assert!(matches!(
+            capture_input_to_relay(CaptureInput::Key {
+                keycode: 30,
+                pressed: true
+            }),
+            Some(InputRelayEvent::Key {
+                keycode: 30,
+                pressed: true
+            })
+        ));
+    }
+
+    #[test]
+    fn nudges_release_cursor_inside_the_screen() {
+        assert_eq!(
+            release_cursor_position(Some((100.0, 50.0)), Some("right")),
+            Some((99.0, 50.0))
+        );
+        assert_eq!(
+            release_cursor_position(Some((0.0, 50.0)), Some("left")),
+            Some((1.0, 50.0))
+        );
+        assert_eq!(release_cursor_position(None, Some("left")), None);
+    }
+}

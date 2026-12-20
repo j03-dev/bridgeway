@@ -2,7 +2,8 @@
 //!
 //! On first start we generate a self-signed Ed25519 certificate. Its private
 //! key goes to GNOME Keyring when available, and to a `0600` file otherwise so
-//! the daemon also works on niri (no keyring daemon running).
+//! the daemon also works in sessions without a keyring daemon (bare niri,
+//! minimal/headless).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

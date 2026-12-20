@@ -7,9 +7,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ashpd = { version = "0.14", features = ["remote_desktop", "screencast", "tokio"] }
+ashpd = { version = "0.14", features = ["input_capture", "remote_desktop", "screencast", "tokio"] }
 bridgeway-proto.workspace = true
+futures-util.workspace = true
 libc.workspace = true
+reis.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

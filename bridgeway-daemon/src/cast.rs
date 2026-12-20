@@ -611,13 +611,8 @@ impl CastManager {
                 .as_ref()
                 .map(RemoteInputSession::capabilities);
             if let Some(capabilities) = capabilities {
-                self.emit_input_status(
-                    &session_id,
-                    &peer_id,
-                    capabilities,
-                    capabilities.detail(),
-                )
-                .await;
+                self.emit_input_status(&session_id, &peer_id, capabilities, capabilities.detail())
+                    .await;
             } else {
                 let detail = input_error
                     .unwrap_or_else(|| "keyboard and pointer input are unavailable".to_string());
