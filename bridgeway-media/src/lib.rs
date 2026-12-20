@@ -2182,26 +2182,19 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::{
-        CaptureCommand, CaptureCrop, CaptureInput, CaptureSendAction, CaptureSignal, EncodedOutput,
-        H264Encoder, InputCapabilities, MediaError, ScreenRegion, capture_geometry, choose_encoder,
-        discrete_scroll_steps, exposed_barrier_segments, next_capture_send_action,
-        pipeline_arguments, screen_dimensions, video_bitrate_kbps,
+        BarrierSegment, CaptureCommand, CaptureCrop, CaptureInput, CaptureSendAction,
+        CaptureSignal, EncodedOutput, H264Encoder, InputCapabilities, MediaError, ScreenRegion,
+        capture_geometry, choose_encoder, discrete_scroll_steps, exposed_barrier_segments,
+        next_capture_send_action, pipeline_arguments, screen_dimensions, video_bitrate_kbps,
     };
 
-    fn screen_region(
-        width: u32,
-        height: u32,
-        x: i32,
-        y: i32,
-    ) -> ashpd::desktop::input_capture::Region {
-        // Region is constructed by deserializing the portal's D-Bus tuple.
-        use ashpd::wire::{LE, serialized::Context, to_bytes};
-
-        to_bytes(Context::new(LE, 0), &(width, height, x, y))
-            .unwrap()
-            .deserialize()
-            .unwrap()
-            .0
+    fn screen_region(width: u32, height: u32, x: i32, y: i32) -> ScreenRegion {
+        ScreenRegion {
+            x: i64::from(x),
+            y: i64::from(y),
+            width: i64::from(width),
+            height: i64::from(height),
+        }
     }
 
     #[test]
@@ -2213,8 +2206,10 @@ mod tests {
             ("top", (-1920, 120, -1, 120)),
             ("bottom", (-1920, 1200, -1, 1200)),
         ] {
+            let segments = exposed_barrier_segments(edge, &[region]).unwrap();
+            assert_eq!(segments.len(), 1, "{edge}");
             assert_eq!(
-                super::barrier_position(edge, region).unwrap().as_tuple(),
+                super::barrier_position(&segments[0]).unwrap().as_tuple(),
                 expected,
                 "{edge}"
             );
@@ -2222,22 +2217,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_or_unrepresentable_portal_regions_and_unassigned_edges() {
-        for (edge, region) in [
-            ("left", screen_region(0, 1080, 0, 0)),
-            ("top", screen_region(1920, 0, 0, 0)),
-            ("right", screen_region(u32::MAX, 1080, 0, 0)),
-            ("bottom", screen_region(1920, u32::MAX, 0, 0)),
-            ("none", screen_region(1920, 1080, 0, 0)),
-        ] {
-            assert!(
-                matches!(
-                    super::barrier_position(edge, region),
-                    Err(MediaError::InputUnavailable(_))
-                ),
-                "unexpected barrier for {edge} on {region:?}"
-            );
-        }
+    fn rejects_unrepresentable_barrier_positions_and_unassigned_edges() {
+        let region = screen_region(1920, 1080, 0, 0);
+        assert!(matches!(
+            exposed_barrier_segments("none", &[region]),
+            Err(MediaError::InputUnavailable(_))
+        ));
+
+        let segment = BarrierSegment {
+            edge: "right".to_string(),
+            line: i64::from(i32::MAX) + 1,
+            start: 0,
+            end: 1,
+        };
+        assert!(matches!(
+            super::barrier_position(&segment),
+            Err(MediaError::InputUnavailable(_))
+        ));
     }
 
     #[test]

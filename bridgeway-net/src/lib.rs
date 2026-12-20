@@ -2778,6 +2778,7 @@ mod cast_tests {
 
         let state = Arc::new(RwLock::new(MeshState::default()));
         let (tx, mut rx) = mpsc::channel(8);
+        let (control_tx, _control_rx) = mpsc::channel(1);
         let event = InputRelayEvent::Key {
             keycode: 30,
             pressed: false,
@@ -2797,11 +2798,14 @@ mod cast_tests {
             ("controller", "outgoing", InputSessionStatus::OutgoingActive),
             ("controller", "waiting", InputSessionStatus::OutgoingPending),
         ] {
-            state
-                .write()
-                .await
-                .input_sessions
-                .insert((device.into(), session.into()), InputSession { status });
+            state.write().await.input_sessions.insert(
+                (device.into(), session.into()),
+                InputSession {
+                    status,
+                    connection_id: 7,
+                    control_tx: control_tx.clone(),
+                },
+            );
         }
 
         for (device, session) in [
@@ -2810,14 +2814,20 @@ mod cast_tests {
             ("controller", "waiting"),
             ("controller", "unknown"),
         ] {
-            relay_input_event(&state, &tx, device, session, event.clone()).await;
+            relay_input_event(&state, &tx, device, session, 7, event.clone()).await;
             assert!(
                 matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
                 "unexpected relay from {device} for {session}"
             );
         }
 
-        relay_input_event(&state, &tx, "controller", "shared-id", event.clone()).await;
+        relay_input_event(&state, &tx, "controller", "shared-id", 8, event.clone()).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        relay_input_event(&state, &tx, "controller", "shared-id", 7, event.clone()).await;
         let MeshEvent::InputRelay(relay) = rx.try_recv().expect("active relay missing") else {
             panic!("expected an input relay");
         };
