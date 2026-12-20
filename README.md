@@ -146,17 +146,55 @@ Screen/second-screen casting is not part of this milestone. See
 
 ## Requirements
 
-- Linux with a running session D-Bus (niri, GNOME, or another Wayland/desktop
+- Linux with a running session D-Bus (GNOME, niri, or another Wayland/desktop
   session).
-- Rust 1.85+ (edition 2024; tested with Rust 1.100).
-- For real accounts: GNOME Online Accounts (`goa-daemon`) with an active
-  account. Without GOA, the development fallback below can be used.
-- For clipboard sync: `xclip` on X11/XWayland (`DISPLAY` set), or a Wayland
-  session with `wl-clipboard` (`wl-copy`/`wl-paste`), or a desktop portal
-  exposing Clipboard/RemoteDesktop (GNOME). Without any of these, the
-  file-store fallback is used and logged.
-- LAN multicast DNS should be reachable; for a two-PC test, allow inbound UDP
-  on the daemon's advertised port (and mDNS UDP 5353) through the firewall.
+- Rust 1.85+ (edition 2024; tested with Rust 1.100) and `pkg-config`.
+- **GTK4 & Graphene development packages** (required to build `bridgeway-viewer`):
+  `gtk4`, `graphene`.
+- **GStreamer + PipeWire + H.264 plugins** (required for window casting):
+  `gst-launch-1.0`, `gst-inspect-1.0`, `pipewiresrc`, an H.264 encoder
+  (`vah264enc` or `x264enc`), and an H.264 decoder (`avdec_h264` or
+  `openh264dec`).
+- **GNOME Online Accounts** (`goa-daemon`) with an active account (or set
+  `BRIDGEWAY_DEV_ACCOUNT_FINGERPRINT` for local dev testing).
+- **Clipboard & media auto-open (optional/recommended)**: `xclip`,
+  `wl-clipboard`, `mpv` (video), `loupe` (images; `totem` fallback).
+- LAN multicast DNS reachable; allow inbound UDP on the daemon's advertised
+  port and mDNS UDP `5353` through the firewall.
+
+### System packages by distro
+
+- **Fedora**:
+  ```bash
+  sudo dnf install pkgconf-pkg-config gtk4-devel graphene-devel \
+    gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good \
+    gstreamer1-plugins-ugly gstreamer1-vaapi gstreamer1-plugin-libav \
+    pipewire-gstreamer xclip wl-clipboard mpv loupe
+  ```
+- **Ubuntu / Debian**:
+  ```bash
+  sudo apt install pkg-config libgtk-4-dev libgraphene-1.0-dev \
+    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-ugly gstreamer1.0-vaapi gstreamer1.0-libav \
+    gstreamer1.0-pipewire xclip wl-clipboard mpv loupe
+  ```
+- **Arch Linux**:
+  ```bash
+  sudo pacman -S pkgconf gtk4 graphene gstreamer gst-plugins-base \
+    gst-plugins-good gst-plugins-ugly gst-vaapi gst-libav \
+    gst-plugin-pipewire xclip wl-clipboard mpv loupe
+  ```
+
+## Install (GNOME user service + extension)
+
+```bash
+./install.sh
+```
+
+This builds `bridgewayd`, `bridgewayctl`, and `bridgeway-viewer`, installs them
+into `~/.local/bin`, installs the GNOME Shell extension, and installs/enables
+`~/.config/systemd/user/bridgeway.service`. Log out and back in to enable the
+extension.
 
 ## Build
 

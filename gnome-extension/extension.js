@@ -1,5 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -29,7 +30,7 @@ export default class BridgewayExtension extends Extension {
 
         this._indicator = new PanelMenu.Button(0.0, _('Bridgeway'));
         this._indicator.add_child(new St.Icon({
-            icon_name: 'network-transmit-receive-symbolic',
+            gicon: Gio.icon_new_for_string(`${this.path}/icons/cast-symbolic.svg`),
             style_class: 'system-status-icon',
         }));
 
@@ -206,7 +207,6 @@ export default class BridgewayExtension extends Extension {
             return;
         }
 
-        const title = source.get_title() || _('Shared window');
         const bufferRect = source.get_buffer_rect();
         const contentRect = source.get_client_content_rect();
         const monitorIndex = source.get_monitor();
@@ -226,6 +226,8 @@ export default class BridgewayExtension extends Extension {
         const cropTop = Math.max(0, contentTop - bufferTop);
         const cropRight = Math.max(0, bufferWidth - (cropLeft + captureWidth));
         const cropBottom = Math.max(0, bufferHeight - (cropTop + captureHeight));
+        const title = this._shortWindowTitle(source);
+        const rect = source.get_frame_rect();
         this._pendingStarts.set(
             peer.deviceId,
             (this._pendingStarts.get(peer.deviceId) ?? 0) + 1
@@ -470,6 +472,19 @@ export default class BridgewayExtension extends Extension {
             );
             this._refreshIncomingOffers();
         }
+    }
+
+    _shortWindowTitle(source) {
+        const appName = Shell.WindowTracker.get_default()
+            .get_window_app(source)
+            ?.get_name()
+            ?.trim();
+        if (appName)
+            return appName;
+        const wmClass = source.get_wm_class()?.trim();
+        if (wmClass)
+            return wmClass;
+        return source.get_title()?.trim() || _('Shared window');
     }
 
     _notify(title, message) {
