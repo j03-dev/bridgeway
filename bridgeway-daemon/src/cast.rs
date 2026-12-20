@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bridgeway_media::{
-    CaptureInfo, CaptureSession, InputCapabilities, MediaError, RemoteInputSession,
+    CaptureCrop, CaptureInfo, CaptureSession, InputCapabilities, MediaError, RemoteInputSession,
 };
 use bridgeway_net::{
     IncomingCastAnswer, IncomingCastInputEvent, IncomingCastOffer, IncomingCastStop,
@@ -107,7 +107,7 @@ impl CastManager {
         device_id: &str,
         window_title: String,
     ) -> Result<String, CastError> {
-        self.start_window_cast_inner(device_id, window_title, None)
+        self.start_window_cast_inner(device_id, window_title, None, None)
             .await
     }
 
@@ -117,7 +117,18 @@ impl CastManager {
         window_title: String,
         dimensions: (u32, u32),
     ) -> Result<String, CastError> {
-        self.start_window_cast_inner(device_id, window_title, Some(dimensions))
+        self.start_window_cast_inner(device_id, window_title, Some(dimensions), None)
+            .await
+    }
+
+    pub async fn start_window_cast_with_crop(
+        &self,
+        device_id: &str,
+        window_title: String,
+        dimensions: (u32, u32),
+        crop: CaptureCrop,
+    ) -> Result<String, CastError> {
+        self.start_window_cast_inner(device_id, window_title, Some(dimensions), Some(crop))
             .await
     }
 
@@ -126,13 +137,17 @@ impl CastManager {
         device_id: &str,
         window_title: String,
         dimensions: Option<(u32, u32)>,
+        crop: Option<CaptureCrop>,
     ) -> Result<String, CastError> {
         self.ensure_peer_online(device_id).await?;
-        let capture = match dimensions {
-            Some(dimensions) => {
+        let capture = match (dimensions, crop) {
+            (Some(dimensions), Some(crop)) => {
+                CaptureSession::start_with_crop(window_title.clone(), dimensions, crop).await?
+            }
+            (Some(dimensions), None) => {
                 CaptureSession::start_with_dimensions(window_title.clone(), dimensions).await?
             }
-            None => CaptureSession::start(window_title.clone()).await?,
+            (None, _) => CaptureSession::start(window_title.clone()).await?,
         };
         self.start_capture_cast(device_id, capture, CastKind::Window)
             .await

@@ -280,7 +280,7 @@ pub struct CaptureSession {
 impl CaptureSession {
     /// Ask the ScreenCast portal to select one window and start encoding it.
     pub async fn start(window_title: impl Into<String>) -> Result<Self, MediaError> {
-        Self::start_source(window_title.into(), SourceType::WINDOW, None).await
+        Self::start_source(window_title.into(), SourceType::WINDOW, None, None).await
     }
 
     /// Start capture using the dimensions of the focused GNOME window.
@@ -288,13 +288,35 @@ impl CaptureSession {
         window_title: impl Into<String>,
         dimensions: (u32, u32),
     ) -> Result<Self, MediaError> {
-        Self::start_source(window_title.into(), SourceType::WINDOW, Some(dimensions)).await
+        Self::start_source(
+            window_title.into(),
+            SourceType::WINDOW,
+            Some(dimensions),
+            None,
+        )
+        .await
+    }
+
+    /// Start capture cropped to the real visible area of the focused window.
+    pub async fn start_with_crop(
+        window_title: impl Into<String>,
+        dimensions: (u32, u32),
+        crop: CaptureCrop,
+    ) -> Result<Self, MediaError> {
+        Self::start_source(
+            window_title.into(),
+            SourceType::WINDOW,
+            Some(dimensions),
+            Some(crop),
+        )
+        .await
     }
 
     async fn start_source(
         window_title: String,
         source: SourceType,
         preferred_dimensions: Option<(u32, u32)>,
+        crop: Option<CaptureCrop>,
     ) -> Result<Self, MediaError> {
         let portal = Screencast::new()
             .await
@@ -332,7 +354,7 @@ impl CaptureSession {
             let stream = response.streams().first().ok_or_else(|| {
                 MediaError::Unavailable("portal selected no capture stream".to_string())
             })?;
-            let geometry = capture_geometry(stream.size(), preferred_dimensions)?;
+            let geometry = capture_geometry(stream.size(), preferred_dimensions, crop)?;
             let node_id = stream.pipe_wire_node_id();
             let pipewire_fd = portal
                 .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -367,6 +389,8 @@ impl CaptureSession {
             node_id,
             width = geometry.width,
             height = geometry.height,
+            crop_left = geometry.crop_left,
+            crop_top = geometry.crop_top,
             crop_right = geometry.crop_right,
             crop_bottom = geometry.crop_bottom,
             bitrate_kbps,
@@ -440,17 +464,43 @@ fn ensure_capture_source_available(
 const MAX_CAPTURE_DIMENSION: u32 = 16_384;
 const MAX_CAPTURE_PIXELS: u64 = 16 * 1024 * 1024;
 
+/// Cropping of the source window inside the portal's monitor-sized buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureCrop {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CaptureGeometry {
     width: u32,
     height: u32,
+    crop_left: u32,
+    crop_top: u32,
     crop_right: u32,
     crop_bottom: u32,
+}
+
+fn validate_capture_dimensions(width: u32, height: u32) -> Result<(), MediaError> {
+    if width == 0
+        || height == 0
+        || width > MAX_CAPTURE_DIMENSION
+        || height > MAX_CAPTURE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS
+    {
+        return Err(MediaError::Unavailable(
+            "capture dimensions are outside the supported range".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn capture_geometry(
     stream_size: Option<(i32, i32)>,
     preferred_dimensions: Option<(u32, u32)>,
+    crop: Option<CaptureCrop>,
 ) -> Result<CaptureGeometry, MediaError> {
     let stream = match stream_size {
         Some((width, height)) => {
@@ -474,40 +524,63 @@ fn capture_geometry(
         None => None,
     };
     let desired = match (stream, preferred_dimensions) {
-        (Some((stream_width, stream_height)), Some((width, height))) => {
+        (_, Some((width, height))) => {
             if width == 0 || height == 0 {
                 return Err(MediaError::Unavailable(
                     "capture dimensions are outside the supported range".to_string(),
                 ));
             }
-            (width.min(stream_width), height.min(stream_height))
+            (width, height)
         }
         (Some(stream), None) => stream,
-        (None, Some(preferred)) => preferred,
         (None, None) => {
             return Err(MediaError::Unavailable(
                 "portal did not provide capture dimensions".to_string(),
             ));
         }
     };
-    let width = even_capture_dimension(desired.0);
-    let height = even_capture_dimension(desired.1);
-    if width == 0
-        || height == 0
-        || width > MAX_CAPTURE_DIMENSION
-        || height > MAX_CAPTURE_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS
-    {
-        return Err(MediaError::Unavailable(
-            "capture dimensions are outside the supported range".to_string(),
-        ));
-    }
-    let (stream_width, stream_height) = stream.unwrap_or((width, height));
+
+    let Some((stream_width, stream_height)) = stream else {
+        // Without the portal buffer size, apply the requested crop as-is.
+        let crop = crop.unwrap_or(CaptureCrop {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        });
+        let width = even_capture_dimension(desired.0);
+        let height = even_capture_dimension(desired.1);
+        validate_capture_dimensions(width, height)?;
+        return Ok(CaptureGeometry {
+            width,
+            height,
+            crop_left: crop.left,
+            crop_top: crop.top,
+            crop_right: crop.right,
+            crop_bottom: crop.bottom,
+        });
+    };
+
+    let crop = crop.unwrap_or(CaptureCrop {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    });
+    let crop_left = crop.left.min(stream_width.saturating_sub(1));
+    let crop_top = crop.top.min(stream_height.saturating_sub(1));
+    let available_width = stream_width - crop_left;
+    let available_height = stream_height - crop_top;
+    let width = even_capture_dimension(desired.0.min(available_width));
+    let height = even_capture_dimension(desired.1.min(available_height));
+    validate_capture_dimensions(width, height)?;
     Ok(CaptureGeometry {
         width,
         height,
-        crop_right: stream_width.saturating_sub(width),
-        crop_bottom: stream_height.saturating_sub(height),
+        crop_left,
+        crop_top,
+        crop_right: available_width - width,
+        crop_bottom: available_height - height,
     })
 }
 
@@ -593,6 +666,8 @@ fn pipeline_arguments(
         "videoconvert".to_string(),
         "!".to_string(),
         "videocrop".to_string(),
+        format!("left={}", geometry.crop_left),
+        format!("top={}", geometry.crop_top),
         format!("right={}", geometry.crop_right),
         format!("bottom={}", geometry.crop_bottom),
         "!".to_string(),
@@ -715,21 +790,29 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     use super::{
-        EncodedOutput, H264Encoder, InputCapabilities, MediaError, capture_geometry,
+        CaptureCrop, EncodedOutput, H264Encoder, InputCapabilities, MediaError, capture_geometry,
         choose_encoder, pipeline_arguments, video_bitrate_kbps,
     };
 
     #[test]
     fn capture_uses_portal_size_when_no_window_dimensions_are_known() {
-        let geometry = capture_geometry(Some((2560, 1440)), None).unwrap();
+        let geometry = capture_geometry(Some((2560, 1440)), None, None).unwrap();
         assert_eq!((geometry.width, geometry.height), (2560, 1440));
-        assert_eq!((geometry.crop_right, geometry.crop_bottom), (0, 0));
+        assert_eq!(
+            (
+                geometry.crop_left,
+                geometry.crop_top,
+                geometry.crop_right,
+                geometry.crop_bottom,
+            ),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
     fn capture_requires_portal_dimensions() {
         assert!(matches!(
-            capture_geometry(None, None),
+            capture_geometry(None, None, None),
             Err(MediaError::Unavailable(message))
                 if message == "portal did not provide capture dimensions"
         ));
@@ -737,33 +820,59 @@ mod tests {
 
     #[test]
     fn capture_crops_monitor_canvas_to_the_real_window_size() {
-        let normal_window = capture_geometry(Some((1920, 1080)), Some((800, 600))).unwrap();
+        let normal_window = capture_geometry(Some((1920, 1080)), Some((800, 600)), None).unwrap();
         assert_eq!(
             (
                 normal_window.width,
                 normal_window.height,
+                normal_window.crop_left,
+                normal_window.crop_top,
                 normal_window.crop_right,
                 normal_window.crop_bottom,
             ),
-            (800, 600, 1120, 480)
+            (800, 600, 0, 0, 1120, 480)
         );
 
         let maximized_above_dock =
-            capture_geometry(Some((1920, 1080)), Some((1920, 1000))).unwrap();
+            capture_geometry(Some((1920, 1080)), Some((1920, 1000)), None).unwrap();
         assert_eq!(
             (
                 maximized_above_dock.width,
                 maximized_above_dock.height,
+                maximized_above_dock.crop_left,
+                maximized_above_dock.crop_top,
                 maximized_above_dock.crop_right,
                 maximized_above_dock.crop_bottom,
             ),
-            (1920, 1000, 0, 80)
+            (1920, 1000, 0, 0, 0, 80)
+        );
+    }
+
+    #[test]
+    fn capture_clips_window_shadow_with_explicit_crop() {
+        let crop = CaptureCrop {
+            left: 16,
+            top: 14,
+            right: 16,
+            bottom: 16,
+        };
+        let geometry = capture_geometry(Some((1920, 1080)), Some((848, 620)), Some(crop)).unwrap();
+        assert_eq!(
+            (
+                geometry.width,
+                geometry.height,
+                geometry.crop_left,
+                geometry.crop_top,
+                geometry.crop_right,
+                geometry.crop_bottom,
+            ),
+            (848, 620, 16, 14, 1056, 446)
         );
     }
 
     #[test]
     fn capture_clamps_window_size_to_stream_and_rounds_to_even_dimensions() {
-        let clamped = capture_geometry(Some((1920, 1080)), Some((2400, 700))).unwrap();
+        let clamped = capture_geometry(Some((1920, 1080)), Some((2400, 700)), None).unwrap();
         assert_eq!(
             (
                 clamped.width,
@@ -774,7 +883,7 @@ mod tests {
             (1920, 700, 0, 380)
         );
 
-        let rounded = capture_geometry(Some((1920, 1080)), Some((801, 601))).unwrap();
+        let rounded = capture_geometry(Some((1920, 1080)), Some((801, 601)), None).unwrap();
         assert_eq!(
             (
                 rounded.width,
@@ -788,27 +897,37 @@ mod tests {
 
     #[test]
     fn focused_window_dimensions_work_when_portal_omits_dimensions() {
-        let geometry = capture_geometry(None, Some((800, 600))).unwrap();
+        let geometry = capture_geometry(None, Some((800, 600)), None).unwrap();
         assert_eq!((geometry.width, geometry.height), (800, 600));
-        assert_eq!((geometry.crop_right, geometry.crop_bottom), (0, 0));
+        assert_eq!(
+            (
+                geometry.crop_left,
+                geometry.crop_top,
+                geometry.crop_right,
+                geometry.crop_bottom,
+            ),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
     fn rejects_unsupported_focused_window_dimensions() {
-        assert!(capture_geometry(None, Some((0, 600))).is_err());
-        assert!(capture_geometry(None, Some((16_384, 16_384))).is_err());
+        assert!(capture_geometry(None, Some((0, 600)), None).is_err());
+        assert!(capture_geometry(None, Some((16_384, 16_384)), None).is_err());
     }
 
     #[test]
     fn pipeline_crops_to_window_size_before_scaling_and_encoding() {
-        let geometry = capture_geometry(Some((1920, 1080)), Some((800, 600))).unwrap();
+        let geometry = capture_geometry(Some((1920, 1080)), Some((800, 600)), None).unwrap();
         let arguments = pipeline_arguments(7, 42, geometry, 12_000, H264Encoder::Vaapi);
         let crop_index = arguments
             .iter()
             .position(|argument| argument == "videocrop")
             .unwrap();
-        assert_eq!(arguments[crop_index + 1], "right=1120");
-        assert_eq!(arguments[crop_index + 2], "bottom=480");
+        assert_eq!(arguments[crop_index + 1], "left=0");
+        assert_eq!(arguments[crop_index + 2], "top=0");
+        assert_eq!(arguments[crop_index + 3], "right=1120");
+        assert_eq!(arguments[crop_index + 4], "bottom=480");
         assert!(
             arguments
                 .iter()

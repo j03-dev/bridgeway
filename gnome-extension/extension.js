@@ -208,25 +208,40 @@ export default class BridgewayExtension extends Extension {
 
         const title = source.get_title() || _('Shared window');
         const bufferRect = source.get_buffer_rect();
+        const contentRect = source.get_client_content_rect();
         const monitorIndex = source.get_monitor();
         const monitorScale = monitorIndex >= 0
             ? global.display.get_monitor_scale(monitorIndex)
             : 1;
         const captureScale = Math.max(1, Math.ceil(monitorScale));
-        const captureWidth = Math.max(1, Math.round(bufferRect.width * captureScale));
-        const captureHeight = Math.max(1, Math.round(bufferRect.height * captureScale));
+        const bufferLeft = Math.round(bufferRect.x * captureScale);
+        const bufferTop = Math.round(bufferRect.y * captureScale);
+        const bufferWidth = Math.round(bufferRect.width * captureScale);
+        const bufferHeight = Math.round(bufferRect.height * captureScale);
+        const contentLeft = Math.round(contentRect.x * captureScale);
+        const contentTop = Math.round(contentRect.y * captureScale);
+        const captureWidth = Math.max(1, Math.round(contentRect.width * captureScale));
+        const captureHeight = Math.max(1, Math.round(contentRect.height * captureScale));
+        const cropLeft = Math.max(0, contentLeft - bufferLeft);
+        const cropTop = Math.max(0, contentTop - bufferTop);
+        const cropRight = Math.max(0, bufferWidth - (cropLeft + captureWidth));
+        const cropBottom = Math.max(0, bufferHeight - (cropTop + captureHeight));
         this._pendingStarts.set(
             peer.deviceId,
             (this._pendingStarts.get(peer.deviceId) ?? 0) + 1
         );
         try {
             const reply = await this._call(
-                'CastWindowWithSize',
-                new GLib.Variant('(ssuu)', [
+                'CastWindowWithCrop',
+                new GLib.Variant('(ssuuuuuu)', [
                     peer.deviceId,
                     title,
                     captureWidth,
                     captureHeight,
+                    cropLeft,
+                    cropTop,
+                    cropRight,
+                    cropBottom,
                 ])
             );
             const [sessionId] = reply.deep_unpack();

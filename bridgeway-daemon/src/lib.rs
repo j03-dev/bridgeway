@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bridgeway_identity::TrustStore;
+use bridgeway_media::CaptureCrop;
 use bridgeway_net::{Mesh, PeerInfo};
 use bridgeway_sync::SyncClient;
 use cast::{CastError, CastManager};
@@ -239,6 +240,36 @@ impl Daemon {
             .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
     }
 
+    async fn cast_window_with_crop(
+        &self,
+        device_id: String,
+        window_title: String,
+        width: u32,
+        height: u32,
+        crop_left: u32,
+        crop_top: u32,
+        crop_right: u32,
+        crop_bottom: u32,
+    ) -> zbus::fdo::Result<String> {
+        validate_cast_window_args(&device_id, &window_title)?;
+        validate_cast_window_dimensions(width, height)?;
+        validate_cast_window_crop(crop_left, crop_top, crop_right, crop_bottom)?;
+        self.casts
+            .start_window_cast_with_crop(
+                &device_id,
+                window_title,
+                (width, height),
+                CaptureCrop {
+                    left: crop_left,
+                    top: crop_top,
+                    right: crop_right,
+                    bottom: crop_bottom,
+                },
+            )
+            .await
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+    }
+
     async fn get_pending_cast_offers(&self) -> Vec<(String, String, String, u32, u32)> {
         self.casts.pending_offers().await
     }
@@ -352,6 +383,20 @@ fn validate_cast_window_dimensions(width: u32, height: u32) -> zbus::fdo::Result
     Ok(())
 }
 
+fn validate_cast_window_crop(
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+) -> zbus::fdo::Result<()> {
+    if left > 16_384 || top > 16_384 || right > 16_384 || bottom > 16_384 {
+        return Err(zbus::fdo::Error::InvalidArgs(
+            "window crop is outside the supported range".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn device_label(hostname: &str) -> String {
     if hostname.trim().is_empty() {
         "Bridgeway PC"
@@ -385,7 +430,8 @@ fn resolve_file_uri(input: &str) -> zbus::fdo::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        device_label, resolve_file_uri, validate_cast_window_args, validate_cast_window_dimensions,
+        device_label, resolve_file_uri, validate_cast_window_args, validate_cast_window_crop,
+        validate_cast_window_dimensions,
     };
 
     #[test]
@@ -420,5 +466,13 @@ mod tests {
         assert!(validate_cast_window_dimensions(800, 600).is_ok());
         assert!(validate_cast_window_dimensions(0, 600).is_err());
         assert!(validate_cast_window_dimensions(16_384, 16_384).is_err());
+    }
+
+    #[test]
+    fn validates_cast_window_crop() {
+        assert!(validate_cast_window_crop(16, 14, 16, 16).is_ok());
+        assert!(validate_cast_window_crop(0, 0, 0, 0).is_ok());
+        assert!(validate_cast_window_crop(16_385, 0, 0, 0).is_err());
+        assert!(validate_cast_window_crop(0, 0, 0, 16_385).is_err());
     }
 }
