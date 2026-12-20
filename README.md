@@ -265,7 +265,7 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `SendFile` | `(ssb) -> s` | `(device_id, file_uri_or_path, auto_open)`; returns `transfer_id` and streams over QUIC in the background |
 | `GetClipboardStatus` | `() -> (ssss)` | `(backend, local_offer_id, remote_offer_id, last_mime_type)` for the Universal Clipboard |
 | `CastWindow` | `(ss) -> s` | Starts a window cast to a trusted online device |
-| `CastWindowWithSize` | `(ssuu) -> s` | Starts a cast using the focused GNOME window's width and height |
+| `CastWindowWithSize` | `(ssuu) -> s` | Starts a cast cropped to the focused GNOME window's real buffer size |
 | `GetPendingCastOffers` | `() -> a(sssuu)` | Pending `(session_id, from_device, title, width, height)` requests |
 | `AcceptCast` | `(s)` | Accepts a pending incoming window cast |
 | `RejectCast` | `(s)` | Rejects a pending incoming window cast |
@@ -414,7 +414,13 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
   the backend instead. Offline concurrent pushes converge through merge on the
   next sync, using last-writer `last_seen` and sticky revocation tombstones.
 - The GNOME Shell extension currently provides window-cast actions only; Quick
-  Settings, edge zones and Nautilus integration are not implemented.
+  Settings, edge zones and Nautilus integration are not implemented. Window
+  casts crop the monitor-sized ScreenCast canvas to the focused window's real
+  buffer at start, so panels/docks are not included in the image and the
+  viewer opens at the source window size (fullscreen when the source covers
+  the monitor). `bridgewayctl cast` does not pass window dimensions and still
+  captures the full monitor canvas; resizing the source window during a cast
+  does not update the crop/resolution until the cast is restarted.
 - The first run may wait up to a couple of seconds for GNOME Keyring service
   activation before falling back to the local `0600` file.
 - If a firewall blocks mDNS or inbound UDP on the advertised QUIC port, peers

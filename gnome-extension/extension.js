@@ -207,7 +207,14 @@ export default class BridgewayExtension extends Extension {
         }
 
         const title = source.get_title() || _('Shared window');
-        const rect = source.get_frame_rect();
+        const bufferRect = source.get_buffer_rect();
+        const monitorIndex = source.get_monitor();
+        const monitorScale = monitorIndex >= 0
+            ? global.display.get_monitor_scale(monitorIndex)
+            : 1;
+        const captureScale = Math.max(1, Math.ceil(monitorScale));
+        const captureWidth = Math.max(1, Math.round(bufferRect.width * captureScale));
+        const captureHeight = Math.max(1, Math.round(bufferRect.height * captureScale));
         this._pendingStarts.set(
             peer.deviceId,
             (this._pendingStarts.get(peer.deviceId) ?? 0) + 1
@@ -218,8 +225,8 @@ export default class BridgewayExtension extends Extension {
                 new GLib.Variant('(ssuu)', [
                     peer.deviceId,
                     title,
-                    Math.max(1, rect.width),
-                    Math.max(1, rect.height),
+                    captureWidth,
+                    captureHeight,
                 ])
             );
             const [sessionId] = reply.deep_unpack();

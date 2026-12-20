@@ -332,29 +332,28 @@ impl CaptureSession {
             let stream = response.streams().first().ok_or_else(|| {
                 MediaError::Unavailable("portal selected no capture stream".to_string())
             })?;
-            let (width, height) = capture_dimensions(stream.size(), preferred_dimensions)?;
+            let geometry = capture_geometry(stream.size(), preferred_dimensions)?;
             let node_id = stream.pipe_wire_node_id();
             let pipewire_fd = portal
                 .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
                 .await
                 .map_err(|err| MediaError::Portal(err.to_string()))?;
-            Ok::<_, MediaError>((node_id, width, height, pipewire_fd))
+            Ok::<_, MediaError>((node_id, geometry, pipewire_fd))
         }
         .await;
 
-        let (node_id, width, height, pipewire_fd) = match selected {
+        let (node_id, geometry, pipewire_fd) = match selected {
             Ok(selected) => selected,
             Err(err) => {
                 let _ = session.close().await;
                 return Err(err);
             }
         };
-        let bitrate_kbps = video_bitrate_kbps(width, height);
+        let bitrate_kbps = video_bitrate_kbps(geometry.width, geometry.height);
         let (child, stdout) = match spawn_pipeline(
             pipewire_fd.as_fd().as_raw_fd(),
             node_id,
-            width,
-            height,
+            geometry,
             bitrate_kbps,
             encoder,
         ) {
@@ -366,8 +365,10 @@ impl CaptureSession {
         };
         tracing::info!(
             node_id,
-            width,
-            height,
+            width = geometry.width,
+            height = geometry.height,
+            crop_right = geometry.crop_right,
+            crop_bottom = geometry.crop_bottom,
             bitrate_kbps,
             ?encoder,
             ?source,
@@ -381,8 +382,8 @@ impl CaptureSession {
             output: EncodedOutput::new(stdout),
             info: CaptureInfo {
                 window_title: window_title.into(),
-                width,
-                height,
+                width: geometry.width,
+                height: geometry.height,
                 codec: "video/x-h264".to_string(),
                 encoder,
                 pipewire_node_id: node_id,
@@ -436,38 +437,82 @@ fn ensure_capture_source_available(
     )))
 }
 
-fn capture_dimensions(
+const MAX_CAPTURE_DIMENSION: u32 = 16_384;
+const MAX_CAPTURE_PIXELS: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureGeometry {
+    width: u32,
+    height: u32,
+    crop_right: u32,
+    crop_bottom: u32,
+}
+
+fn capture_geometry(
     stream_size: Option<(i32, i32)>,
     preferred_dimensions: Option<(u32, u32)>,
-) -> Result<(u32, u32), MediaError> {
-    let dimensions = if let Some((width, height)) = stream_size {
-        (
-            u32::try_from(width).map_err(|_| {
+) -> Result<CaptureGeometry, MediaError> {
+    let stream = match stream_size {
+        Some((width, height)) => {
+            let width = u32::try_from(width).map_err(|_| {
                 MediaError::Unavailable("portal returned invalid capture width".to_string())
-            })?,
-            u32::try_from(height).map_err(|_| {
+            })?;
+            let height = u32::try_from(height).map_err(|_| {
                 MediaError::Unavailable("portal returned invalid capture height".to_string())
-            })?,
-        )
-    } else if let Some(dimensions) = preferred_dimensions {
-        dimensions
-    } else {
-        return Err(MediaError::Unavailable(
-            "portal did not provide capture dimensions".to_string(),
-        ));
+            })?;
+            if width == 0
+                || height == 0
+                || width > MAX_CAPTURE_DIMENSION
+                || height > MAX_CAPTURE_DIMENSION
+            {
+                return Err(MediaError::Unavailable(
+                    "portal capture dimensions are outside the supported range".to_string(),
+                ));
+            }
+            Some((width, height))
+        }
+        None => None,
     };
-    let (width, height) = dimensions;
+    let desired = match (stream, preferred_dimensions) {
+        (Some((stream_width, stream_height)), Some((width, height))) => {
+            if width == 0 || height == 0 {
+                return Err(MediaError::Unavailable(
+                    "capture dimensions are outside the supported range".to_string(),
+                ));
+            }
+            (width.min(stream_width), height.min(stream_height))
+        }
+        (Some(stream), None) => stream,
+        (None, Some(preferred)) => preferred,
+        (None, None) => {
+            return Err(MediaError::Unavailable(
+                "portal did not provide capture dimensions".to_string(),
+            ));
+        }
+    };
+    let width = even_capture_dimension(desired.0);
+    let height = even_capture_dimension(desired.1);
     if width == 0
         || height == 0
-        || width > 16_384
-        || height > 16_384
-        || u64::from(width) * u64::from(height) > 16_777_216
+        || width > MAX_CAPTURE_DIMENSION
+        || height > MAX_CAPTURE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS
     {
         return Err(MediaError::Unavailable(
             "capture dimensions are outside the supported range".to_string(),
         ));
     }
-    Ok((width, height))
+    let (stream_width, stream_height) = stream.unwrap_or((width, height));
+    Ok(CaptureGeometry {
+        width,
+        height,
+        crop_right: stream_width.saturating_sub(width),
+        crop_bottom: stream_height.saturating_sub(height),
+    })
+}
+
+fn even_capture_dimension(dimension: u32) -> u32 {
+    dimension & !1
 }
 
 async fn probe_encoder() -> Result<H264Encoder, MediaError> {
@@ -486,6 +531,7 @@ async fn probe_encoder() -> Result<H264Encoder, MediaError> {
     for element in [
         "pipewiresrc",
         "videoconvert",
+        "videocrop",
         "videoscale",
         "h264parse",
         "fdsink",
@@ -524,49 +570,51 @@ fn choose_encoder(
     }
 }
 
-fn spawn_pipeline(
+fn pipeline_arguments(
     pipewire_fd: i32,
     node_id: u32,
-    width: u32,
-    height: u32,
+    geometry: CaptureGeometry,
     bitrate_kbps: u32,
     encoder: H264Encoder,
-) -> Result<(Child, ChildStdout), MediaError> {
-    let mut command = Command::new("gst-launch-1.0");
-    command.args(["-q", "pipewiresrc"]);
-    command
-        .arg(format!("fd={pipewire_fd}"))
-        .arg(format!("path={node_id}"))
-        .args([
-            "do-timestamp=true",
-            "!",
-            "queue",
-            "max-size-buffers=2",
-            "max-size-bytes=0",
-            "max-size-time=0",
-            "leaky=downstream",
-            "!",
-            "videoconvert",
-            "!",
-            "videoscale",
-            "!",
-        ])
-        .arg(format!(
-            "video/x-raw,format=NV12,width={width},height={height}"
-        ))
-        .arg("!")
-        .arg(encoder.element())
-        .arg(format!("bitrate={bitrate_kbps}"));
+) -> Vec<String> {
+    let mut arguments = vec![
+        "-q".to_string(),
+        "pipewiresrc".to_string(),
+        format!("fd={pipewire_fd}"),
+        format!("path={node_id}"),
+        "do-timestamp=true".to_string(),
+        "!".to_string(),
+        "queue".to_string(),
+        "max-size-buffers=2".to_string(),
+        "max-size-bytes=0".to_string(),
+        "max-size-time=0".to_string(),
+        "leaky=downstream".to_string(),
+        "!".to_string(),
+        "videoconvert".to_string(),
+        "!".to_string(),
+        "videocrop".to_string(),
+        format!("right={}", geometry.crop_right),
+        format!("bottom={}", geometry.crop_bottom),
+        "!".to_string(),
+        "videoscale".to_string(),
+        "!".to_string(),
+        format!(
+            "video/x-raw,format=NV12,width={},height={}",
+            geometry.width, geometry.height
+        ),
+        "!".to_string(),
+        encoder.element().to_string(),
+        format!("bitrate={bitrate_kbps}"),
+    ];
     match encoder {
-        H264Encoder::Vaapi => {
-            command.arg("b-frames=0");
-        }
+        H264Encoder::Vaapi => arguments.push("b-frames=0".to_string()),
         H264Encoder::Software => {
-            command.args(["tune=zerolatency", "speed-preset=ultrafast"]);
+            arguments.push("tune=zerolatency".to_string());
+            arguments.push("speed-preset=ultrafast".to_string());
         }
     }
-    command
-        .args([
+    arguments.extend(
+        [
             "!",
             "h264parse",
             "config-interval=-1",
@@ -576,7 +624,29 @@ fn spawn_pipeline(
             "fdsink",
             "fd=1",
             "sync=false",
-        ])
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    arguments
+}
+
+fn spawn_pipeline(
+    pipewire_fd: i32,
+    node_id: u32,
+    geometry: CaptureGeometry,
+    bitrate_kbps: u32,
+    encoder: H264Encoder,
+) -> Result<(Child, ChildStdout), MediaError> {
+    let mut command = Command::new("gst-launch-1.0");
+    command.args(pipeline_arguments(
+        pipewire_fd,
+        node_id,
+        geometry,
+        bitrate_kbps,
+        encoder,
+    ));
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
@@ -645,47 +715,112 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     use super::{
-        EncodedOutput, H264Encoder, InputCapabilities, MediaError, capture_dimensions,
-        choose_encoder, video_bitrate_kbps,
+        EncodedOutput, H264Encoder, InputCapabilities, MediaError, capture_geometry,
+        choose_encoder, pipeline_arguments, video_bitrate_kbps,
     };
 
     #[test]
-    fn capture_uses_portal_size_when_available() {
-        assert_eq!(
-            capture_dimensions(Some((2560, 1440)), None).unwrap(),
-            (2560, 1440)
-        );
+    fn capture_uses_portal_size_when_no_window_dimensions_are_known() {
+        let geometry = capture_geometry(Some((2560, 1440)), None).unwrap();
+        assert_eq!((geometry.width, geometry.height), (2560, 1440));
+        assert_eq!((geometry.crop_right, geometry.crop_bottom), (0, 0));
     }
 
     #[test]
     fn capture_requires_portal_dimensions() {
         assert!(matches!(
-            capture_dimensions(None, None),
+            capture_geometry(None, None),
             Err(MediaError::Unavailable(message))
                 if message == "portal did not provide capture dimensions"
         ));
     }
 
     #[test]
-    fn portal_dimensions_take_priority_over_logical_window_geometry() {
+    fn capture_crops_monitor_canvas_to_the_real_window_size() {
+        let normal_window = capture_geometry(Some((1920, 1080)), Some((800, 600))).unwrap();
         assert_eq!(
-            capture_dimensions(Some((1920, 1080)), Some((800, 600))).unwrap(),
-            (1920, 1080)
+            (
+                normal_window.width,
+                normal_window.height,
+                normal_window.crop_right,
+                normal_window.crop_bottom,
+            ),
+            (800, 600, 1120, 480)
+        );
+
+        let maximized_above_dock =
+            capture_geometry(Some((1920, 1080)), Some((1920, 1000))).unwrap();
+        assert_eq!(
+            (
+                maximized_above_dock.width,
+                maximized_above_dock.height,
+                maximized_above_dock.crop_right,
+                maximized_above_dock.crop_bottom,
+            ),
+            (1920, 1000, 0, 80)
+        );
+    }
+
+    #[test]
+    fn capture_clamps_window_size_to_stream_and_rounds_to_even_dimensions() {
+        let clamped = capture_geometry(Some((1920, 1080)), Some((2400, 700))).unwrap();
+        assert_eq!(
+            (
+                clamped.width,
+                clamped.height,
+                clamped.crop_right,
+                clamped.crop_bottom,
+            ),
+            (1920, 700, 0, 380)
+        );
+
+        let rounded = capture_geometry(Some((1920, 1080)), Some((801, 601))).unwrap();
+        assert_eq!(
+            (
+                rounded.width,
+                rounded.height,
+                rounded.crop_right,
+                rounded.crop_bottom,
+            ),
+            (800, 600, 1120, 480)
         );
     }
 
     #[test]
     fn focused_window_dimensions_work_when_portal_omits_dimensions() {
-        assert_eq!(
-            capture_dimensions(None, Some((800, 600))).unwrap(),
-            (800, 600)
-        );
+        let geometry = capture_geometry(None, Some((800, 600))).unwrap();
+        assert_eq!((geometry.width, geometry.height), (800, 600));
+        assert_eq!((geometry.crop_right, geometry.crop_bottom), (0, 0));
     }
 
     #[test]
     fn rejects_unsupported_focused_window_dimensions() {
-        assert!(capture_dimensions(None, Some((0, 600))).is_err());
-        assert!(capture_dimensions(None, Some((16_384, 16_384))).is_err());
+        assert!(capture_geometry(None, Some((0, 600))).is_err());
+        assert!(capture_geometry(None, Some((16_384, 16_384))).is_err());
+    }
+
+    #[test]
+    fn pipeline_crops_to_window_size_before_scaling_and_encoding() {
+        let geometry = capture_geometry(Some((1920, 1080)), Some((800, 600))).unwrap();
+        let arguments = pipeline_arguments(7, 42, geometry, 12_000, H264Encoder::Vaapi);
+        let crop_index = arguments
+            .iter()
+            .position(|argument| argument == "videocrop")
+            .unwrap();
+        assert_eq!(arguments[crop_index + 1], "right=1120");
+        assert_eq!(arguments[crop_index + 2], "bottom=480");
+        assert!(
+            arguments
+                .iter()
+                .any(|argument| argument == "video/x-raw,format=NV12,width=800,height=600")
+        );
+        assert!(
+            crop_index
+                < arguments
+                    .iter()
+                    .position(|arg| arg == "videoscale")
+                    .unwrap()
+        );
     }
 
     #[test]

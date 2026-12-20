@@ -80,6 +80,19 @@ fn fitted_window_size(
 }
 
 #[cfg(any(feature = "gtk-ui", test))]
+fn source_covers_monitor(
+    source_width: u32,
+    source_height: u32,
+    monitor_width: u32,
+    monitor_height: u32,
+    scale_factor: i32,
+) -> bool {
+    let scale = u32::try_from(scale_factor.max(1)).unwrap_or(1);
+    source_width >= monitor_width.saturating_mul(scale)
+        && source_height >= monitor_height.saturating_mul(scale)
+}
+
+#[cfg(any(feature = "gtk-ui", test))]
 fn normalize_pointer(
     x: f64,
     y: f64,
@@ -231,9 +244,16 @@ pub mod gtk_ui {
         let app = gtk4::Application::builder()
             .application_id("org.bridgeway.Viewer")
             .build();
-        let (max_width, max_height) = maximum_viewer_size();
+        let (max_width, max_height, monitor_scale) = primary_monitor_geometry();
         let (viewer_width, viewer_height) =
             crate::fitted_window_size(offer.width, offer.height, max_width, max_height);
+        let fullscreen = crate::source_covers_monitor(
+            offer.width,
+            offer.height,
+            max_width,
+            max_height,
+            monitor_scale,
+        );
         let activation_offer = offer.clone();
         let frame_rx = Rc::new(RefCell::new(frame_rx));
         app.connect_activate(move |app| {
@@ -429,6 +449,9 @@ pub mod gtk_ui {
                 gtk4::glib::ControlFlow::Continue
             });
             window.present();
+            if fullscreen {
+                window.fullscreen();
+            }
             picture.grab_focus();
             emit_message(&ViewerMessage::Ready);
         });
@@ -463,21 +486,22 @@ pub mod gtk_ui {
         }
     }
 
-    fn maximum_viewer_size() -> (u32, u32) {
+    fn primary_monitor_geometry() -> (u32, u32, i32) {
         let Some(display) = gtk4::gdk::Display::default() else {
-            return (1280, 900);
+            return (1280, 900, 1);
         };
         let monitors = display.monitors();
         let Some(monitor) = monitors
             .item(0)
             .and_then(|item| item.downcast::<gtk4::gdk::Monitor>().ok())
         else {
-            return (1280, 900);
+            return (1280, 900, 1);
         };
         let geometry = monitor.geometry();
         (
             u32::try_from(geometry.width()).unwrap_or(1280).max(1),
             u32::try_from(geometry.height()).unwrap_or(900).max(1),
+            monitor.scale_factor().max(1),
         )
     }
 
@@ -565,7 +589,7 @@ mod tests {
 
     use super::{
         ViewerMessage, ViewerSession, ViewerState, WindowOffer, decoder_pipeline_arguments,
-        fitted_window_size, gtk_application_arguments, normalize_pointer,
+        fitted_window_size, gtk_application_arguments, normalize_pointer, source_covers_monitor,
     };
 
     fn offer() -> WindowOffer {
@@ -616,6 +640,14 @@ mod tests {
             gtk_application_arguments(arguments),
             vec!["bridgeway-viewer".to_owned()]
         );
+    }
+
+    #[test]
+    fn viewer_uses_fullscreen_only_when_source_covers_the_monitor() {
+        assert!(source_covers_monitor(1920, 1080, 1920, 1080, 1));
+        assert!(!source_covers_monitor(1920, 1048, 1920, 1080, 1));
+        assert!(source_covers_monitor(3840, 2160, 1920, 1080, 2));
+        assert!(!source_covers_monitor(1920, 1080, 1920, 1080, 2));
     }
 
     #[test]
