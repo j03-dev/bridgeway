@@ -460,6 +460,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decodes_consecutive_universal_control_frames_in_order() {
+        let sequence = [
+            Frame::InputHandoffAck {
+                session_id: "declined".into(),
+                accepted: false,
+            },
+            Frame::PointerAxis {
+                session_id: "active".into(),
+                axis: PointerAxis::Horizontal,
+                steps: 64,
+            },
+            Frame::InputRelease {
+                session_id: "active".into(),
+            },
+            Frame::EdgeAssignment {
+                device_id: "pc-a".into(),
+                edge: "none".into(),
+            },
+        ];
+        let (mut writer, mut reader) = duplex(256);
+        for frame in &sequence {
+            write_frame(&mut writer, frame).await.unwrap();
+        }
+        for expected in sequence {
+            assert_eq!(read_frame::<_, Frame>(&mut reader).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_oversized_frame() {
         let (mut a, mut b) = duplex(64);
         a.write_all(&((MAX_FRAME_BYTES as u32) + 1).to_le_bytes())

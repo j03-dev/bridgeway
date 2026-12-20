@@ -1207,6 +1207,64 @@ mod tests {
     }
 
     #[test]
+    fn bounds_relay_motion_and_scroll_without_losing_direction() {
+        assert_eq!(
+            capture_input_to_relay(CaptureInput::PointerMotion {
+                dx: -21_000.0,
+                dy: 21_000.0
+            }),
+            Some(InputRelayEvent::Motion {
+                dx: -20_000.0,
+                dy: 20_000.0
+            })
+        );
+        assert_eq!(
+            capture_input_to_relay(CaptureInput::Axis {
+                vertical: true,
+                steps: i32::MIN
+            }),
+            Some(InputRelayEvent::Axis {
+                axis: PointerAxis::Vertical,
+                steps: -64
+            })
+        );
+        assert_eq!(
+            capture_input_to_relay(CaptureInput::Button {
+                button: 0x110,
+                pressed: false
+            }),
+            Some(InputRelayEvent::Button {
+                button: 0x110,
+                pressed: false
+            })
+        );
+    }
+
+    #[test]
+    fn releasing_a_modifier_disarms_the_local_release_shortcut() {
+        let mut pressed_keys = std::collections::HashSet::new();
+        // Linux input keycodes: Meta, Alt, left arrow.
+        for (keycode, pressed, releases_session) in [
+            (125, true, false),
+            (56, true, false),
+            (56, false, false),
+            (105, true, false),
+            (105, false, false),
+            (56, true, false),
+            (105, true, true),
+        ] {
+            assert_eq!(
+                is_local_release_shortcut(
+                    &CaptureInput::Key { keycode, pressed },
+                    &mut pressed_keys,
+                ),
+                releases_session,
+                "keycode {keycode}, pressed {pressed}"
+            );
+        }
+    }
+
+    #[test]
     fn nudges_release_cursor_inside_the_screen() {
         assert_eq!(
             release_cursor_position(Some((100.0, 50.0)), Some("right")),

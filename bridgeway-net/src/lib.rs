@@ -2724,6 +2724,107 @@ mod cast_tests {
         assert!(!valid_input_event(InputEventType::Key, 0.5, 0.5, 0, 1));
     }
 
+    #[tokio::test]
+    async fn delivers_relay_only_for_the_matching_active_incoming_session() {
+        use super::{InputSession, InputSessionStatus, MeshEvent, MeshState, relay_input_event};
+        use std::sync::Arc;
+        use tokio::sync::{RwLock, mpsc};
+
+        let state = Arc::new(RwLock::new(MeshState::default()));
+        let (tx, mut rx) = mpsc::channel(8);
+        let event = InputRelayEvent::Key {
+            keycode: 30,
+            pressed: false,
+        };
+
+        for (device, session, status) in [
+            (
+                "controller",
+                "shared-id",
+                InputSessionStatus::IncomingActive,
+            ),
+            (
+                "other-peer",
+                "shared-id",
+                InputSessionStatus::IncomingPending,
+            ),
+            ("controller", "outgoing", InputSessionStatus::OutgoingActive),
+            ("controller", "waiting", InputSessionStatus::OutgoingPending),
+        ] {
+            state
+                .write()
+                .await
+                .input_sessions
+                .insert((device.into(), session.into()), InputSession { status });
+        }
+
+        for (device, session) in [
+            ("other-peer", "shared-id"),
+            ("controller", "outgoing"),
+            ("controller", "waiting"),
+            ("controller", "unknown"),
+        ] {
+            relay_input_event(&state, &tx, device, session, event.clone()).await;
+            assert!(
+                matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "unexpected relay from {device} for {session}"
+            );
+        }
+
+        relay_input_event(&state, &tx, "controller", "shared-id", event.clone()).await;
+        let MeshEvent::InputRelay(relay) = rx.try_recv().expect("active relay missing") else {
+            panic!("expected an input relay");
+        };
+        assert_eq!(relay.from_device, "controller");
+        assert_eq!(relay.session_id, "shared-id");
+        assert_eq!(relay.event, event);
+    }
+
+    #[test]
+    fn validates_input_relay_limits_on_both_axes() {
+        let motion = InputRelayEvent::Motion {
+            dx: -20_000.0,
+            dy: 20_000.0,
+        };
+        let longest_id = "a".repeat(128);
+        assert_eq!(
+            input_relay_frame(&longest_id, &motion).unwrap(),
+            Frame::PointerMotion {
+                session_id: longest_id.clone(),
+                dx: -20_000.0,
+                dy: 20_000.0,
+            }
+        );
+        let oversized_id = "a".repeat(129);
+        for id in [" \t", oversized_id.as_str()] {
+            assert!(input_relay_frame(id, &motion).is_err(), "accepted {id:?}");
+        }
+        for dy in [-20_001.0, 20_001.0, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(input_relay_frame("uc-1", &InputRelayEvent::Motion { dx: 0.0, dy }).is_err());
+        }
+        for (steps, valid) in [(-65, false), (-64, true), (64, true), (65, false)] {
+            let frame = input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Axis {
+                    axis: PointerAxis::Horizontal,
+                    steps,
+                },
+            );
+            if valid {
+                assert_eq!(
+                    frame.unwrap(),
+                    Frame::PointerAxis {
+                        session_id: "uc-1".into(),
+                        axis: PointerAxis::Horizontal,
+                        steps,
+                    }
+                );
+            } else {
+                assert!(frame.is_err(), "accepted {steps} scroll steps");
+            }
+        }
+    }
+
     #[test]
     fn validates_input_relay_frames() {
         assert!(valid_edge("left"));

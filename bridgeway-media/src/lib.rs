@@ -1764,6 +1764,58 @@ mod tests {
         choose_encoder, pipeline_arguments, video_bitrate_kbps,
     };
 
+    fn screen_region(
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+    ) -> ashpd::desktop::input_capture::Region {
+        // Region is constructed by deserializing the portal's D-Bus tuple.
+        use ashpd::wire::{LE, serialized::Context, to_bytes};
+
+        to_bytes(Context::new(LE, 0), &(width, height, x, y))
+            .unwrap()
+            .deserialize()
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn positions_barriers_on_each_edge_of_an_offset_screen() {
+        let region = screen_region(1920, 1080, -1920, 120);
+        for (edge, expected) in [
+            ("left", (-1920, 120, -1920, 1199)),
+            ("right", (0, 120, 0, 1199)),
+            ("top", (-1920, 120, -1, 120)),
+            ("bottom", (-1920, 1200, -1, 1200)),
+        ] {
+            assert_eq!(
+                super::barrier_position(edge, region).unwrap().as_tuple(),
+                expected,
+                "{edge}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_or_unrepresentable_portal_regions_and_unassigned_edges() {
+        for (edge, region) in [
+            ("left", screen_region(0, 1080, 0, 0)),
+            ("top", screen_region(1920, 0, 0, 0)),
+            ("right", screen_region(u32::MAX, 1080, 0, 0)),
+            ("bottom", screen_region(1920, u32::MAX, 0, 0)),
+            ("none", screen_region(1920, 1080, 0, 0)),
+        ] {
+            assert!(
+                matches!(
+                    super::barrier_position(edge, region),
+                    Err(MediaError::InputUnavailable(_))
+                ),
+                "unexpected barrier for {edge} on {region:?}"
+            );
+        }
+    }
+
     #[test]
     fn capture_uses_portal_size_when_no_window_dimensions_are_known() {
         let geometry = capture_geometry(Some((2560, 1440)), None, None).unwrap();

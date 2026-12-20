@@ -365,6 +365,42 @@ mod tests {
     }
 
     #[test]
+    fn matches_edge_targets_by_id_or_complete_hostname_labels() {
+        let id = "abc123";
+        let hostname = "Workstation.local";
+        for query in [id, "WORKSTATION.LOCAL", "workstation"] {
+            assert!(super::device_matches(id, hostname, query), "{query}");
+        }
+        for query in ["ABC123", "work", "workstation.example", ""] {
+            assert!(!super::device_matches(id, hostname, query), "{query}");
+        }
+        assert!(super::device_matches(id, "", id));
+        assert!(!super::device_matches(id, "", ""));
+    }
+
+    #[test]
+    fn parses_release_without_a_session_as_the_active_session_request() {
+        let cli = Cli::try_parse_from(["bridgewayctl", "uc", "release"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Uc {
+                command: super::UcCommand::Release { session_id }
+            }) if session_id.is_empty()
+        ));
+    }
+
+    #[test]
+    fn rejects_an_edge_command_without_the_edge_argument() {
+        let error = Cli::try_parse_from(["bridgewayctl", "uc", "edge", "Laptop-B"])
+            .err()
+            .expect("edge command requires both a device and an edge");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
     fn parses_universal_control_commands() {
         let status = Cli::try_parse_from(["bridgewayctl", "uc", "status"]).unwrap();
         assert!(matches!(
