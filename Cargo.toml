@@ -48,6 +48,8 @@ oo7 = "0.7"
 dirs = "6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reis = { version = "0.7", features = ["tokio"] }
 zstd = "0.14"
 mime_guess = "2"
 url = "2"

@@ -1,6 +1,8 @@
 //! Local D-Bus API (`org.bridgeway.Daemon1`) for Bridgeway.
 
 pub mod cast;
+pub mod edges;
+pub mod input_control;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -11,6 +13,7 @@ use bridgeway_media::CaptureCrop;
 use bridgeway_net::{Mesh, PeerInfo};
 use bridgeway_sync::SyncClient;
 use cast::{CastError, CastManager};
+use input_control::InputControlManager;
 use tokio::sync::{Mutex, Notify, RwLock};
 use zbus::interface;
 
@@ -19,6 +22,30 @@ pub const OBJECT_PATH: &str = "/org/bridgeway/Daemon";
 pub const INTERFACE: &str = "org.bridgeway.Daemon1";
 
 const VALID_EDGES: [&str; 5] = ["left", "right", "top", "bottom", "none"];
+
+/// Snapshot of the Universal Control state exposed over D-Bus.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputControlStatus {
+    /// `idle`, `starting`, `waiting`, `active`, `incoming`, `unavailable`.
+    pub state: String,
+    /// Peer currently controlling or being controlled.
+    pub peer: String,
+    /// Edge involved in the handoff.
+    pub edge: String,
+    /// Active handoff session ID.
+    pub session_id: String,
+    /// Human-readable detail (permission prompt, portal error, ...).
+    pub detail: String,
+}
+
+impl InputControlStatus {
+    pub fn idle() -> Self {
+        Self {
+            state: "idle".to_string(),
+            ..Self::default()
+        }
+    }
+}
 
 /// Snapshot of the Universal Clipboard state exposed over D-Bus.
 #[derive(Debug, Clone)]
@@ -63,6 +90,7 @@ pub struct Daemon {
     pub mesh: Arc<Mesh>,
     pub casts: CastManager,
     pub clipboard: Arc<RwLock<ClipboardStatus>>,
+    pub input_control: InputControlManager,
 }
 
 #[interface(name = "org.bridgeway.Daemon1")]
@@ -150,8 +178,38 @@ impl Daemon {
                 "invalid edge {edge:?}; expected one of {VALID_EDGES:?}"
             )));
         }
-        self.edges.lock().await.insert(device_id, edge);
+        if device_id.trim().is_empty() || device_id == self.device_id {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "invalid edge target device".to_string(),
+            ));
+        }
+        crate::edges::update_edge_assignment(&self.edges, &device_id, &edge)
+            .await
+            .map_err(zbus::fdo::Error::Failed)?;
+        if let Err(err) = self.mesh.set_edge(&device_id, &edge).await {
+            tracing::warn!("failed to propagate edge assignment to {device_id}: {err}");
+        }
+        self.input_control.edges_changed().await;
+        tracing::info!("assigned local screen edge {edge} to device {device_id}");
         Ok(())
+    }
+
+    /// Returns `(state, peer_device, edge, session_id, detail)`.
+    async fn get_input_control_status(&self) -> (String, String, String, String, String) {
+        let status = self.input_control.status().await;
+        (
+            status.state,
+            status.peer,
+            status.edge,
+            status.session_id,
+            status.detail,
+        )
+    }
+
+    /// Release the active Universal Control session (or a specific one).
+    /// An empty `session_id` releases whichever session is active.
+    async fn release_input_session(&self, session_id: String) -> zbus::fdo::Result<bool> {
+        Ok(self.input_control.release_session(&session_id).await)
     }
 
     async fn revoke_device(&self, device_id: String) -> zbus::fdo::Result<bool> {
@@ -347,6 +405,16 @@ impl Daemon {
         device_id: String,
         keyboard_available: bool,
         pointer_available: bool,
+        detail: String,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn input_control_changed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        state: String,
+        peer_device: String,
+        edge: String,
+        session_id: String,
         detail: String,
     ) -> zbus::Result<()>;
 }

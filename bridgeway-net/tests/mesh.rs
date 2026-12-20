@@ -8,10 +8,11 @@ use std::time::Duration;
 use bridgeway_identity::{DeviceIdentity, TrustStore, cert_fingerprint, generate_key_material};
 use bridgeway_net::{
     IncomingCastAnswer, IncomingCastInputEvent, IncomingCastOffer, IncomingClipboardFile,
-    IncomingClipboardOffer, IncomingClipboardPayload, IncomingMediaChunk, Mesh, MeshConfig,
-    MeshEvent, PeerInfo,
+    IncomingClipboardOffer, IncomingClipboardPayload, IncomingEdgeAssignment, IncomingInputHandoff,
+    IncomingInputHandoffAnswer, IncomingInputRelay, IncomingInputRelease, IncomingMediaChunk,
+    InputRelayEvent, Mesh, MeshConfig, MeshEvent, PeerInfo,
 };
-use bridgeway_proto::{CastKind, InputEventType};
+use bridgeway_proto::{CastKind, InputEventType, PointerAxis};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -247,6 +248,121 @@ async fn wait_media_end(
     })
     .await
     .expect("timed out waiting for media stream end")
+}
+
+async fn wait_edge_assignment(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_edge: &str,
+) -> IncomingEdgeAssignment {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::EdgeAssignment(assignment))
+                    if assignment.from_device == expected_from
+                        && assignment.edge == expected_edge =>
+                {
+                    return assignment;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for edge assignment")
+}
+
+async fn wait_input_handoff(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) -> IncomingInputHandoff {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::InputHandoff(handoff))
+                    if handoff.from_device == expected_from
+                        && handoff.session_id == expected_session =>
+                {
+                    return handoff;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for input handoff")
+}
+
+async fn wait_input_handoff_answer(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) -> IncomingInputHandoffAnswer {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::InputHandoffAnswer(answer))
+                    if answer.from_device == expected_from
+                        && answer.session_id == expected_session =>
+                {
+                    return answer;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for input handoff answer")
+}
+
+async fn wait_input_release(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) -> IncomingInputRelease {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::InputReleased(release))
+                    if release.from_device == expected_from
+                        && release.session_id == expected_session =>
+                {
+                    return release;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for input release")
+}
+
+async fn wait_input_relay(
+    rx: &mut tokio::sync::mpsc::Receiver<MeshEvent>,
+    expected_from: &str,
+    expected_session: &str,
+) -> IncomingInputRelay {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await {
+                Some(MeshEvent::InputRelay(relay))
+                    if relay.from_device == expected_from
+                        && relay.session_id == expected_session =>
+                {
+                    return relay;
+                }
+                Some(_) => continue,
+                None => panic!("mesh event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for input relay")
 }
 
 async fn wait_cast_stopped(
@@ -618,6 +734,195 @@ async fn two_peers_discover_and_connect() {
         "stopping a cast must cancel its media writer"
     );
 
+    // Universal Control: assign screen edges, negotiate a handoff, relay
+    // pointer/button/scroll/keyboard input, and release the session.
+    mesh_a
+        .set_edge("bbbbbbbbbbbbbbbb", "right")
+        .await
+        .expect("assign A right edge to B");
+    wait_edge_assignment(&mut rx_b, "aaaaaaaaaaaaaaaa", "right").await;
+    mesh_b
+        .set_edge("aaaaaaaaaaaaaaaa", "left")
+        .await
+        .expect("assign B left edge to A");
+    wait_edge_assignment(&mut rx_a, "bbbbbbbbbbbbbbbb", "left").await;
+
+    mesh_a
+        .offer_input_handoff("bbbbbbbbbbbbbbbb", "uc-1".to_string(), "right", 1920, 1080)
+        .await
+        .expect("offer input handoff");
+    let handoff = wait_input_handoff(&mut rx_b, "aaaaaaaaaaaaaaaa", "uc-1").await;
+    assert_eq!(handoff.edge, "right");
+    assert_eq!((handoff.width, handoff.height), (1920, 1080));
+    assert!(
+        mesh_a
+            .send_input_relay(
+                "bbbbbbbbbbbbbbbb",
+                "uc-1",
+                InputRelayEvent::Motion { dx: 1.0, dy: 2.0 },
+            )
+            .await
+            .is_err(),
+        "input must not relay before the receiver accepts the handoff"
+    );
+    mesh_b
+        .answer_input_handoff("aaaaaaaaaaaaaaaa", "uc-1", true)
+        .await
+        .expect("accept input handoff");
+    let answer = wait_input_handoff_answer(&mut rx_a, "bbbbbbbbbbbbbbbb", "uc-1").await;
+    assert!(answer.accepted);
+    assert!(
+        mesh_b
+            .answer_input_handoff("aaaaaaaaaaaaaaaa", "uc-1", true)
+            .await
+            .is_err(),
+        "an incoming handoff can only be answered once"
+    );
+
+    mesh_a
+        .send_input_relay(
+            "bbbbbbbbbbbbbbbb",
+            "uc-1",
+            InputRelayEvent::Motion { dx: 1.5, dy: -2.0 },
+        )
+        .await
+        .expect("relay pointer motion");
+    let relayed = wait_input_relay(&mut rx_b, "aaaaaaaaaaaaaaaa", "uc-1").await;
+    assert_eq!(relayed.event, InputRelayEvent::Motion { dx: 1.5, dy: -2.0 });
+    mesh_a
+        .send_input_relay(
+            "bbbbbbbbbbbbbbbb",
+            "uc-1",
+            InputRelayEvent::Button {
+                button: 0x110,
+                pressed: true,
+            },
+        )
+        .await
+        .expect("relay pointer button");
+    let relayed = wait_input_relay(&mut rx_b, "aaaaaaaaaaaaaaaa", "uc-1").await;
+    assert_eq!(
+        relayed.event,
+        InputRelayEvent::Button {
+            button: 0x110,
+            pressed: true
+        }
+    );
+    mesh_a
+        .send_input_relay(
+            "bbbbbbbbbbbbbbbb",
+            "uc-1",
+            InputRelayEvent::Axis {
+                axis: PointerAxis::Vertical,
+                steps: -2,
+            },
+        )
+        .await
+        .expect("relay scroll axis");
+    let relayed = wait_input_relay(&mut rx_b, "aaaaaaaaaaaaaaaa", "uc-1").await;
+    assert_eq!(
+        relayed.event,
+        InputRelayEvent::Axis {
+            axis: PointerAxis::Vertical,
+            steps: -2
+        }
+    );
+    mesh_a
+        .send_input_relay(
+            "bbbbbbbbbbbbbbbb",
+            "uc-1",
+            InputRelayEvent::Key {
+                keycode: 30,
+                pressed: true,
+            },
+        )
+        .await
+        .expect("relay keyboard key");
+    let relayed = wait_input_relay(&mut rx_b, "aaaaaaaaaaaaaaaa", "uc-1").await;
+    assert_eq!(
+        relayed.event,
+        InputRelayEvent::Key {
+            keycode: 30,
+            pressed: true
+        }
+    );
+
+    mesh_a
+        .send_input_release("bbbbbbbbbbbbbbbb", "uc-1")
+        .await
+        .expect("release input session");
+    wait_input_release(&mut rx_b, "aaaaaaaaaaaaaaaa", "uc-1").await;
+    assert!(
+        mesh_a
+            .send_input_relay(
+                "bbbbbbbbbbbbbbbb",
+                "uc-1",
+                InputRelayEvent::Motion { dx: 1.0, dy: 1.0 },
+            )
+            .await
+            .is_err(),
+        "released input sessions must not relay input"
+    );
+
+    // Rejecting a handoff, and rejecting a handoff whose edge no longer matches.
+    mesh_a
+        .set_edge("bbbbbbbbbbbbbbbb", "bottom")
+        .await
+        .expect("reassign A edge to B");
+    wait_edge_assignment(&mut rx_b, "aaaaaaaaaaaaaaaa", "bottom").await;
+    mesh_a
+        .offer_input_handoff(
+            "bbbbbbbbbbbbbbbb",
+            "uc-rejected".to_string(),
+            "bottom",
+            1280,
+            720,
+        )
+        .await
+        .expect("offer rejected handoff");
+    wait_input_handoff(&mut rx_b, "aaaaaaaaaaaaaaaa", "uc-rejected").await;
+    mesh_b
+        .answer_input_handoff("aaaaaaaaaaaaaaaa", "uc-rejected", false)
+        .await
+        .expect("reject handoff");
+    let rejected = wait_input_handoff_answer(&mut rx_a, "bbbbbbbbbbbbbbbb", "uc-rejected").await;
+    assert!(!rejected.accepted);
+    assert!(
+        mesh_a
+            .send_input_relay(
+                "bbbbbbbbbbbbbbbb",
+                "uc-rejected",
+                InputRelayEvent::Motion { dx: 1.0, dy: 1.0 },
+            )
+            .await
+            .is_err(),
+        "rejected handoffs must not relay input"
+    );
+
+    mesh_b
+        .set_edge("aaaaaaaaaaaaaaaa", "none")
+        .await
+        .expect("clear B edge assignment to A");
+    wait_edge_assignment(&mut rx_a, "bbbbbbbbbbbbbbbb", "none").await;
+    mesh_a
+        .set_edge("bbbbbbbbbbbbbbbb", "none")
+        .await
+        .expect("clear A edge assignment to B");
+    wait_edge_assignment(&mut rx_b, "aaaaaaaaaaaaaaaa", "none").await;
+    assert!(
+        mesh_a
+            .offer_input_handoff(
+                "bbbbbbbbbbbbbbbb",
+                "uc-unassigned".to_string(),
+                "bottom",
+                1280,
+                720
+            )
+            .await
+            .is_err(),
+        "handoffs require an assigned edge"
+    );
+
     mesh_a
         .offer_cast(
             "bbbbbbbbbbbbbbbb",
@@ -637,8 +942,32 @@ async fn two_peers_discover_and_connect() {
         .expect("accept disconnect cast");
     let accepted = wait_cast_answer(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-disconnect").await;
     assert!(accepted.accepted);
+
+    mesh_a
+        .set_edge("bbbbbbbbbbbbbbbb", "right")
+        .await
+        .expect("assign A edge for disconnect test");
+    wait_edge_assignment(&mut rx_b, "aaaaaaaaaaaaaaaa", "right").await;
+    mesh_a
+        .offer_input_handoff(
+            "bbbbbbbbbbbbbbbb",
+            "uc-disconnect".to_string(),
+            "right",
+            1920,
+            1080,
+        )
+        .await
+        .expect("offer handoff before disconnect");
+    wait_input_handoff(&mut rx_b, "aaaaaaaaaaaaaaaa", "uc-disconnect").await;
+    mesh_b
+        .answer_input_handoff("aaaaaaaaaaaaaaaa", "uc-disconnect", true)
+        .await
+        .expect("accept handoff before disconnect");
+    let accepted = wait_input_handoff_answer(&mut rx_a, "bbbbbbbbbbbbbbbb", "uc-disconnect").await;
+    assert!(accepted.accepted);
     mesh_b.shutdown();
     wait_cast_stopped(&mut rx_a, "bbbbbbbbbbbbbbbb", "cast-disconnect").await;
+    wait_input_release(&mut rx_a, "bbbbbbbbbbbbbbbb", "uc-disconnect").await;
 
     mesh_a.shutdown();
 }

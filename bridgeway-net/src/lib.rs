@@ -20,8 +20,8 @@ use bridgeway_identity::{
 };
 use bridgeway_proto::{
     CastKind, ClipboardFileHeader, ClipboardFileInfo, DataStreamHeader, Frame, InputEventType,
-    MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILES, MediaStreamHeader, capabilities, read_chunk,
-    read_frame, write_chunk, write_frame,
+    MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILES, MediaStreamHeader, PointerAxis, capabilities,
+    read_chunk, read_frame, write_chunk, write_frame,
 };
 use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -59,6 +59,11 @@ pub enum MeshEvent {
     CastInputEvent(IncomingCastInputEvent),
     MediaChunk(IncomingMediaChunk),
     MediaStreamEnded(IncomingMediaStreamEnded),
+    EdgeAssignment(IncomingEdgeAssignment),
+    InputHandoff(IncomingInputHandoff),
+    InputHandoffAnswer(IncomingInputHandoffAnswer),
+    InputReleased(IncomingInputRelease),
+    InputRelay(IncomingInputRelay),
 }
 
 /// A file received from a trusted peer and saved locally.
@@ -163,6 +168,57 @@ pub struct IncomingMediaStreamEnded {
     pub session_id: String,
 }
 
+/// Universal Control: a peer announced that `edge` on its own screens is
+/// assigned to this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingEdgeAssignment {
+    pub from_device: String,
+    pub edge: String,
+}
+
+/// Universal Control: a peer captured its pointer at `edge` and wants to
+/// drive this device's pointer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingInputHandoff {
+    pub from_device: String,
+    pub session_id: String,
+    pub edge: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Universal Control: the receiver accepted or rejected an input handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingInputHandoffAnswer {
+    pub from_device: String,
+    pub session_id: String,
+    pub accepted: bool,
+}
+
+/// Universal Control: an input session was ended by the peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingInputRelease {
+    pub from_device: String,
+    pub session_id: String,
+}
+
+/// Universal Control: one relayed input event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputRelayEvent {
+    Motion { dx: f32, dy: f32 },
+    Button { button: u32, pressed: bool },
+    Axis { axis: PointerAxis, steps: i32 },
+    Key { keycode: u32, pressed: bool },
+}
+
+/// Universal Control: an input event relayed by the capturing peer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IncomingInputRelay {
+    pub from_device: String,
+    pub session_id: String,
+    pub event: InputRelayEvent,
+}
+
 #[derive(Clone)]
 pub struct MeshConfig {
     /// Account fingerprint derived from the GOA account.
@@ -195,6 +251,8 @@ pub enum NetError {
     Clipboard(String),
     #[error("cast error: {0}")]
     Cast(String),
+    #[error("input control error: {0}")]
+    Input(String),
 }
 
 #[derive(Clone)]
@@ -250,6 +308,29 @@ struct MeshState {
     local_clipboard_frame: Option<Frame>,
     local_clipboard_files: Option<LocalClipboardFiles>,
     cast_sessions: HashMap<(String, String), CastSession>,
+    /// Edges assigned on this device's screens to peers (`device_id -> edge`).
+    local_edges: HashMap<String, String>,
+    /// Edges a peer assigned on its screens to this device (`device_id -> edge`).
+    remote_edges: HashMap<String, String>,
+    input_sessions: HashMap<(String, String), InputSession>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputSessionStatus {
+    /// We offered a handoff and are waiting for the receiver's answer.
+    OutgoingPending,
+    /// The receiver accepted: we may stream input events for this session.
+    OutgoingActive,
+    /// A peer offered a handoff and we have not answered yet.
+    IncomingPending,
+    /// We accepted the handoff and may inject input for this session.
+    IncomingActive,
+}
+
+struct InputSession {
+    status: InputSessionStatus,
+    connection_id: usize,
+    control_tx: mpsc::Sender<Frame>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +402,7 @@ pub struct Mesh {
     endpoint: quinn::Endpoint,
     state: Arc<RwLock<MeshState>>,
     local_addr: SocketAddr,
+    device_id: String,
 }
 
 impl Mesh {
@@ -360,6 +442,7 @@ impl Mesh {
                 endpoint,
                 state,
                 local_addr,
+                device_id: config.identity.device_id.clone(),
             },
             rx,
         ))
@@ -544,6 +627,215 @@ impl Mesh {
         })
         .await
         .map_err(|_| NetError::Cast(format!("control stream to {device_id} is closed")))
+    }
+
+    /// Assign an edge of this device's screens to `device_id` (`"none"`
+    /// clears it) and propagate the assignment to the peer. The assignment
+    /// drives Universal Control: capturing the pointer at that edge is then
+    /// offered to `device_id`.
+    pub async fn set_edge(&self, device_id: &str, edge: &str) -> Result<(), NetError> {
+        if !valid_edge(edge) {
+            return Err(NetError::Input(format!("invalid edge {edge:?}")));
+        }
+        if device_id.trim().is_empty() || device_id == self.device_id {
+            return Err(NetError::Input("invalid edge target".to_string()));
+        }
+        let tx = {
+            let mut state = self.state.write().await;
+            if edge == "none" {
+                state.local_edges.remove(device_id);
+            } else {
+                state
+                    .local_edges
+                    .insert(device_id.to_string(), edge.to_string());
+            }
+            state
+                .connections
+                .get(device_id)
+                .map(|connection| connection.control_tx.clone())
+        };
+        if let Some(tx) = tx
+            && tx
+                .send(Frame::EdgeAssignment {
+                    device_id: self.device_id.clone(),
+                    edge: edge.to_string(),
+                })
+                .await
+                .is_err()
+        {
+            return Err(NetError::Input(format!(
+                "control stream to {device_id} is closed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Offer a Universal Control input handoff to `device_id`, which must have
+    /// assigned `edge` on its screens to this device.
+    pub async fn offer_input_handoff(
+        &self,
+        device_id: &str,
+        session_id: String,
+        edge: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(), NetError> {
+        if !valid_edge(edge)
+            || edge == "none"
+            || session_id.trim().is_empty()
+            || session_id.len() > 128
+            || width == 0
+            || height == 0
+            || width > 16_384
+            || height > 16_384
+        {
+            return Err(NetError::Input("invalid input handoff".to_string()));
+        }
+        let key = (device_id.to_string(), session_id.clone());
+        let (tx, connection_id) = {
+            let mut state = self.state.write().await;
+            let connection = state
+                .connections
+                .get(device_id)
+                .map(|connection| (connection.control_tx.clone(), connection.conn.stable_id()))
+                .ok_or_else(|| NetError::Input(format!("device {device_id} is not online")))?;
+            if state.input_sessions.contains_key(&key) {
+                return Err(NetError::Input(format!(
+                    "input session {session_id} already exists"
+                )));
+            }
+            if state.local_edges.get(device_id).map(String::as_str) != Some(edge) {
+                return Err(NetError::Input(format!(
+                    "no {edge} edge is assigned to {device_id}"
+                )));
+            }
+            state.input_sessions.insert(
+                key.clone(),
+                InputSession {
+                    status: InputSessionStatus::OutgoingPending,
+                    connection_id: connection.1,
+                    control_tx: connection.0.clone(),
+                },
+            );
+            connection
+        };
+        if tx
+            .send(Frame::InputHandoff {
+                session_id: session_id.clone(),
+                edge: edge.to_string(),
+                width,
+                height,
+            })
+            .await
+            .is_err()
+        {
+            remove_input_session_for_connection(
+                &mut self.state.write().await.input_sessions,
+                &key,
+                connection_id,
+            );
+            return Err(NetError::Input(format!(
+                "control stream to {device_id} is closed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Accept or reject an incoming Universal Control input handoff.
+    pub async fn answer_input_handoff(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        accepted: bool,
+    ) -> Result<(), NetError> {
+        let key = (device_id.to_string(), session_id.to_string());
+        let (tx, connection_id) = {
+            let mut state = self.state.write().await;
+            let session = state
+                .input_sessions
+                .get_mut(&key)
+                .filter(|session| session.status == InputSessionStatus::IncomingPending)
+                .ok_or_else(|| {
+                    NetError::Input(format!("unknown pending input handoff {session_id}"))
+                })?;
+            let connection_id = session.connection_id;
+            let tx = session.control_tx.clone();
+            if accepted {
+                session.status = InputSessionStatus::IncomingActive;
+            } else {
+                state.input_sessions.remove(&key);
+            }
+            (tx, connection_id)
+        };
+        if tx
+            .send(Frame::InputHandoffAck {
+                session_id: session_id.to_string(),
+                accepted,
+            })
+            .await
+            .is_err()
+        {
+            remove_input_session_for_connection(
+                &mut self.state.write().await.input_sessions,
+                &key,
+                connection_id,
+            );
+            return Err(NetError::Input(format!(
+                "control stream to {device_id} is closed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// End an input session locally and notify the peer (best effort).
+    pub async fn send_input_release(
+        &self,
+        device_id: &str,
+        session_id: &str,
+    ) -> Result<(), NetError> {
+        let key = (device_id.to_string(), session_id.to_string());
+        let (tx, known) = {
+            let mut state = self.state.write().await;
+            let session = state.input_sessions.remove(&key);
+            let known = session.is_some();
+            (session.map(|session| session.control_tx), known)
+        };
+        if !known {
+            return Err(NetError::Input(format!(
+                "unknown input session {session_id}"
+            )));
+        }
+        if let Some(tx) = tx {
+            let _ = tx
+                .send(Frame::InputRelease {
+                    session_id: session_id.to_string(),
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Relay one Universal Control input event on an active outgoing session.
+    pub async fn send_input_relay(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        event: InputRelayEvent,
+    ) -> Result<(), NetError> {
+        let frame = input_relay_frame(session_id, &event)?;
+        let key = (device_id.to_string(), session_id.to_string());
+        let tx = self
+            .state
+            .read()
+            .await
+            .input_sessions
+            .get(&key)
+            .filter(|session| session.status == InputSessionStatus::OutgoingActive)
+            .map(|session| session.control_tx.clone())
+            .ok_or_else(|| NetError::Input(format!("input session {session_id} is not active")))?;
+        tx.send(frame)
+            .await
+            .map_err(|_| NetError::Input(format!("control stream to {device_id} is closed")))
     }
 
     /// Open the single media stream for an accepted outgoing cast.
@@ -853,6 +1145,126 @@ impl Mesh {
     }
 }
 
+fn valid_edge(edge: &str) -> bool {
+    matches!(edge, "left" | "right" | "top" | "bottom" | "none")
+}
+
+fn valid_input_delta(delta: f32) -> bool {
+    delta.is_finite() && delta.abs() <= 20_000.0
+}
+
+fn input_relay_frame(session_id: &str, event: &InputRelayEvent) -> Result<Frame, NetError> {
+    if session_id.trim().is_empty() || session_id.len() > 128 {
+        return Err(NetError::Input("invalid input session_id".to_string()));
+    }
+    match event {
+        InputRelayEvent::Motion { dx, dy } => {
+            if !valid_input_delta(*dx) || !valid_input_delta(*dy) {
+                return Err(NetError::Input("invalid pointer motion delta".to_string()));
+            }
+            Ok(Frame::PointerMotion {
+                session_id: session_id.to_string(),
+                dx: *dx,
+                dy: *dy,
+            })
+        }
+        InputRelayEvent::Button { button, pressed } => {
+            if !(1..=0x2ff).contains(button) {
+                return Err(NetError::Input("invalid pointer button".to_string()));
+            }
+            Ok(Frame::PointerButton {
+                session_id: session_id.to_string(),
+                button: *button,
+                pressed: *pressed,
+            })
+        }
+        InputRelayEvent::Axis { axis, steps } => {
+            if !(-64..=64).contains(steps) || *steps == 0 {
+                return Err(NetError::Input("invalid pointer axis steps".to_string()));
+            }
+            Ok(Frame::PointerAxis {
+                session_id: session_id.to_string(),
+                axis: *axis,
+                steps: *steps,
+            })
+        }
+        InputRelayEvent::Key { keycode, pressed } => {
+            if !(1..=0x2ff).contains(keycode) {
+                return Err(NetError::Input("invalid keyboard keycode".to_string()));
+            }
+            Ok(Frame::KeyboardKey {
+                session_id: session_id.to_string(),
+                keycode: *keycode,
+                pressed: *pressed,
+            })
+        }
+    }
+}
+
+async fn relay_input_event(
+    state: &Arc<RwLock<MeshState>>,
+    tx: &mpsc::Sender<MeshEvent>,
+    device_id: &str,
+    session_id: &str,
+    connection_id: usize,
+    event: InputRelayEvent,
+) {
+    let key = (device_id.to_string(), session_id.to_string());
+    let active = state
+        .read()
+        .await
+        .input_sessions
+        .get(&key)
+        .is_some_and(|session| {
+            session.connection_id == connection_id
+                && session.status == InputSessionStatus::IncomingActive
+        });
+    if !active {
+        tracing::warn!("ignoring input relay for inactive session {session_id} from {device_id}");
+        return;
+    }
+    let _ = tx
+        .send(MeshEvent::InputRelay(IncomingInputRelay {
+            from_device: device_id.to_string(),
+            session_id: session_id.to_string(),
+            event,
+        }))
+        .await;
+}
+
+fn remove_input_session_for_connection(
+    sessions: &mut HashMap<(String, String), InputSession>,
+    key: &(String, String),
+    connection_id: usize,
+) -> bool {
+    if sessions
+        .get(key)
+        .is_some_and(|session| session.connection_id == connection_id)
+    {
+        sessions.remove(key);
+        true
+    } else {
+        false
+    }
+}
+
+fn remove_input_sessions_for_connection(
+    sessions: &mut HashMap<(String, String), InputSession>,
+    device_id: &str,
+    connection_id: usize,
+) -> Vec<String> {
+    let keys: Vec<_> = sessions
+        .iter()
+        .filter(|((peer_id, _), session)| {
+            peer_id == device_id && session.connection_id == connection_id
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| sessions.remove(&key).map(|_| key.1))
+        .collect()
+}
+
 fn valid_cast_offer(session_id: &str, title: &str, width: u32, height: u32, codec: &str) -> bool {
     !session_id.trim().is_empty()
         && session_id.len() <= 128
@@ -1142,6 +1554,7 @@ async fn handle_connection(
     state: Arc<RwLock<MeshState>>,
     tx: mpsc::Sender<MeshEvent>,
 ) -> Result<(), NetError> {
+    let connection_id = conn.stable_id();
     let peer_fp = peer_fingerprint(&conn)
         .ok_or_else(|| NetError::Config("peer presented no certificate".to_string()))?;
 
@@ -1159,7 +1572,8 @@ async fn handle_connection(
         capabilities: capabilities::CLIPBOARD
             | capabilities::FILE_TRANSFER
             | capabilities::WINDOW_CAST
-            | capabilities::INPUT_RELAY,
+            | capabilities::INPUT_RELAY
+            | capabilities::INPUT_CONTROL,
         cert_fingerprint: config.identity.cert_fingerprint.clone(),
     };
     write_frame(&mut send, &hello).await?;
@@ -1304,6 +1718,19 @@ async fn handle_connection(
         let _ = control_tx.try_send(Frame::ClipboardFilesOffer {
             offer_id: files.offer_id,
             files: files.files,
+        });
+    }
+
+    // Replay our edge assignments so a peer that connects later still knows
+    // which of our screen edges is assigned to it for Universal Control.
+    let assigned_edge = {
+        let state = state.read().await;
+        state.local_edges.get(&device_id).cloned()
+    };
+    if let Some(edge) = assigned_edge {
+        let _ = control_tx.try_send(Frame::EdgeAssignment {
+            device_id: config.identity.device_id.clone(),
+            edge,
         });
     }
 
@@ -1516,6 +1943,214 @@ async fn handle_connection(
                         .await;
                 }
             }
+            Ok(Frame::EdgeAssignment {
+                device_id: claimed,
+                edge,
+            }) => {
+                if claimed != device_id || !valid_edge(&edge) {
+                    tracing::warn!("ignoring invalid edge assignment from {device_id}");
+                    continue;
+                }
+                if edge == "none" {
+                    state.write().await.remote_edges.remove(&device_id);
+                } else {
+                    state
+                        .write()
+                        .await
+                        .remote_edges
+                        .insert(device_id.clone(), edge.clone());
+                }
+                let _ = tx
+                    .send(MeshEvent::EdgeAssignment(IncomingEdgeAssignment {
+                        from_device: device_id.clone(),
+                        edge,
+                    }))
+                    .await;
+            }
+            Ok(Frame::InputHandoff {
+                session_id,
+                edge,
+                width,
+                height,
+            }) => {
+                let valid = !session_id.trim().is_empty()
+                    && session_id.len() <= 128
+                    && valid_edge(&edge)
+                    && edge != "none"
+                    && width > 0
+                    && height > 0
+                    && width <= 16_384
+                    && height <= 16_384;
+                if !valid {
+                    tracing::warn!("ignoring invalid input handoff from {device_id}");
+                    let _ = control_tx.try_send(Frame::InputHandoffAck {
+                        session_id,
+                        accepted: false,
+                    });
+                    continue;
+                }
+                let key = (device_id.clone(), session_id.clone());
+                let accepted_for_review = {
+                    let mut state = state.write().await;
+                    let edge_matches = state.remote_edges.get(&device_id).map(String::as_str)
+                        == Some(edge.as_str());
+                    if !edge_matches || state.input_sessions.contains_key(&key) {
+                        false
+                    } else {
+                        state.input_sessions.insert(
+                            key,
+                            InputSession {
+                                status: InputSessionStatus::IncomingPending,
+                                connection_id,
+                                control_tx: control_tx.clone(),
+                            },
+                        );
+                        true
+                    }
+                };
+                if accepted_for_review {
+                    let _ = tx
+                        .send(MeshEvent::InputHandoff(IncomingInputHandoff {
+                            from_device: device_id.clone(),
+                            session_id,
+                            edge,
+                            width,
+                            height,
+                        }))
+                        .await;
+                } else {
+                    let _ = control_tx.try_send(Frame::InputHandoffAck {
+                        session_id,
+                        accepted: false,
+                    });
+                }
+            }
+            Ok(Frame::InputHandoffAck {
+                session_id,
+                accepted,
+            }) => {
+                let key = (device_id.clone(), session_id.clone());
+                let answer = {
+                    let mut state = state.write().await;
+                    let pending = state.input_sessions.get(&key).is_some_and(|session| {
+                        session.connection_id == connection_id
+                            && session.status == InputSessionStatus::OutgoingPending
+                    });
+                    if !pending {
+                        None
+                    } else if accepted {
+                        if let Some(session) = state.input_sessions.get_mut(&key) {
+                            session.status = InputSessionStatus::OutgoingActive;
+                        }
+                        Some(IncomingInputHandoffAnswer {
+                            from_device: device_id.clone(),
+                            session_id,
+                            accepted: true,
+                        })
+                    } else {
+                        remove_input_session_for_connection(
+                            &mut state.input_sessions,
+                            &key,
+                            connection_id,
+                        );
+                        Some(IncomingInputHandoffAnswer {
+                            from_device: device_id.clone(),
+                            session_id,
+                            accepted: false,
+                        })
+                    }
+                };
+                if let Some(answer) = answer {
+                    let _ = tx.send(MeshEvent::InputHandoffAnswer(answer)).await;
+                }
+            }
+            Ok(Frame::InputRelease { session_id }) => {
+                let key = (device_id.clone(), session_id.clone());
+                if remove_input_session_for_connection(
+                    &mut state.write().await.input_sessions,
+                    &key,
+                    connection_id,
+                ) {
+                    let _ = tx
+                        .send(MeshEvent::InputReleased(IncomingInputRelease {
+                            from_device: device_id.clone(),
+                            session_id,
+                        }))
+                        .await;
+                }
+            }
+            Ok(Frame::PointerMotion { session_id, dx, dy }) => {
+                if !valid_input_delta(dx) || !valid_input_delta(dy) {
+                    tracing::warn!("ignoring invalid pointer motion from {device_id}");
+                    continue;
+                }
+                relay_input_event(
+                    &state,
+                    &tx,
+                    &device_id,
+                    &session_id,
+                    connection_id,
+                    InputRelayEvent::Motion { dx, dy },
+                )
+                .await;
+            }
+            Ok(Frame::PointerButton {
+                session_id,
+                button,
+                pressed,
+            }) => {
+                if !(1..=0x2ff).contains(&button) {
+                    tracing::warn!("ignoring invalid pointer button from {device_id}");
+                    continue;
+                }
+                relay_input_event(
+                    &state,
+                    &tx,
+                    &device_id,
+                    &session_id,
+                    connection_id,
+                    InputRelayEvent::Button { button, pressed },
+                )
+                .await;
+            }
+            Ok(Frame::PointerAxis {
+                session_id,
+                axis,
+                steps,
+            }) => {
+                if !(-64..=64).contains(&steps) || steps == 0 {
+                    tracing::warn!("ignoring invalid pointer axis from {device_id}");
+                    continue;
+                }
+                relay_input_event(
+                    &state,
+                    &tx,
+                    &device_id,
+                    &session_id,
+                    connection_id,
+                    InputRelayEvent::Axis { axis, steps },
+                )
+                .await;
+            }
+            Ok(Frame::KeyboardKey {
+                session_id,
+                keycode,
+                pressed,
+            }) => {
+                if !(1..=0x2ff).contains(&keycode) {
+                    tracing::warn!("ignoring invalid keyboard key from {device_id}");
+                    continue;
+                }
+                relay_input_event(
+                    &state,
+                    &tx,
+                    &device_id,
+                    &session_id,
+                    connection_id,
+                    InputRelayEvent::Key { keycode, pressed },
+                )
+                .await;
+            }
             Ok(Frame::InputEvent {
                 session_id,
                 event_type,
@@ -1565,14 +2200,19 @@ async fn handle_connection(
     }
 
     writer_handle.abort();
-    let (changed, stopped_casts) = {
+    let (changed, stopped_casts, stopped_inputs) = {
         let mut state = state.write().await;
         let same_connection = state
             .connections
             .get(&device_id)
             .map(|connection| connection.conn.stable_id())
-            == Some(conn.stable_id());
+            == Some(connection_id);
         let mut stopped_casts = Vec::new();
+        let stopped_inputs = remove_input_sessions_for_connection(
+            &mut state.input_sessions,
+            &device_id,
+            connection_id,
+        );
         if same_connection {
             state.connections.remove(&device_id);
             state.connected.remove(&device_id);
@@ -1588,6 +2228,7 @@ async fn handle_connection(
                     stopped_casts.push(key.1);
                 }
             }
+            state.remote_edges.remove(&device_id);
         }
         let changed = if let Some(peer) = state.peers.get_mut(&device_id) {
             if same_connection {
@@ -1599,11 +2240,19 @@ async fn handle_connection(
         } else {
             false
         };
-        (changed, stopped_casts)
+        (changed, stopped_casts, stopped_inputs)
     };
     for session_id in stopped_casts {
         let _ = tx
             .send(MeshEvent::CastStopped(IncomingCastStop {
+                from_device: device_id.clone(),
+                session_id,
+            }))
+            .await;
+    }
+    for session_id in stopped_inputs {
+        let _ = tx
+            .send(MeshEvent::InputReleased(IncomingInputRelease {
                 from_device: device_id.clone(),
                 session_id,
             }))
@@ -2064,8 +2713,12 @@ impl ClientCertVerifier for AcceptAnyClientCert {
 
 #[cfg(test)]
 mod cast_tests {
-    use super::{valid_cast_offer, valid_input_event};
-    use bridgeway_proto::InputEventType;
+    use super::{
+        InputRelayEvent, InputSession, InputSessionStatus, input_relay_frame,
+        remove_input_sessions_for_connection, valid_cast_offer, valid_edge, valid_input_event,
+    };
+    use bridgeway_proto::{Frame, InputEventType, PointerAxis};
+    use std::collections::HashMap;
 
     #[test]
     fn validates_cast_metadata_and_normalized_input() {
@@ -2114,12 +2767,247 @@ mod cast_tests {
             0x0100_00e9,
             0
         ));
-        assert!(!valid_input_event(
-            InputEventType::Key,
-            0.5,
-            0.5,
-            0,
-            1
+        assert!(!valid_input_event(InputEventType::Key, 0.5, 0.5, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn delivers_relay_only_for_the_matching_active_incoming_session() {
+        use super::{InputSession, InputSessionStatus, MeshEvent, MeshState, relay_input_event};
+        use std::sync::Arc;
+        use tokio::sync::{RwLock, mpsc};
+
+        let state = Arc::new(RwLock::new(MeshState::default()));
+        let (tx, mut rx) = mpsc::channel(8);
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        let event = InputRelayEvent::Key {
+            keycode: 30,
+            pressed: false,
+        };
+
+        for (device, session, status) in [
+            (
+                "controller",
+                "shared-id",
+                InputSessionStatus::IncomingActive,
+            ),
+            (
+                "other-peer",
+                "shared-id",
+                InputSessionStatus::IncomingPending,
+            ),
+            ("controller", "outgoing", InputSessionStatus::OutgoingActive),
+            ("controller", "waiting", InputSessionStatus::OutgoingPending),
+        ] {
+            state.write().await.input_sessions.insert(
+                (device.into(), session.into()),
+                InputSession {
+                    status,
+                    connection_id: 7,
+                    control_tx: control_tx.clone(),
+                },
+            );
+        }
+
+        for (device, session) in [
+            ("other-peer", "shared-id"),
+            ("controller", "outgoing"),
+            ("controller", "waiting"),
+            ("controller", "unknown"),
+        ] {
+            relay_input_event(&state, &tx, device, session, 7, event.clone()).await;
+            assert!(
+                matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                "unexpected relay from {device} for {session}"
+            );
+        }
+
+        relay_input_event(&state, &tx, "controller", "shared-id", 8, event.clone()).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
         ));
+
+        relay_input_event(&state, &tx, "controller", "shared-id", 7, event.clone()).await;
+        let MeshEvent::InputRelay(relay) = rx.try_recv().expect("active relay missing") else {
+            panic!("expected an input relay");
+        };
+        assert_eq!(relay.from_device, "controller");
+        assert_eq!(relay.session_id, "shared-id");
+        assert_eq!(relay.event, event);
+    }
+
+    #[test]
+    fn validates_input_relay_limits_on_both_axes() {
+        let motion = InputRelayEvent::Motion {
+            dx: -20_000.0,
+            dy: 20_000.0,
+        };
+        let longest_id = "a".repeat(128);
+        assert_eq!(
+            input_relay_frame(&longest_id, &motion).unwrap(),
+            Frame::PointerMotion {
+                session_id: longest_id.clone(),
+                dx: -20_000.0,
+                dy: 20_000.0,
+            }
+        );
+        let oversized_id = "a".repeat(129);
+        for id in [" \t", oversized_id.as_str()] {
+            assert!(input_relay_frame(id, &motion).is_err(), "accepted {id:?}");
+        }
+        for dy in [-20_001.0, 20_001.0, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(input_relay_frame("uc-1", &InputRelayEvent::Motion { dx: 0.0, dy }).is_err());
+        }
+        for (steps, valid) in [(-65, false), (-64, true), (64, true), (65, false)] {
+            let frame = input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Axis {
+                    axis: PointerAxis::Horizontal,
+                    steps,
+                },
+            );
+            if valid {
+                assert_eq!(
+                    frame.unwrap(),
+                    Frame::PointerAxis {
+                        session_id: "uc-1".into(),
+                        axis: PointerAxis::Horizontal,
+                        steps,
+                    }
+                );
+            } else {
+                assert!(frame.is_err(), "accepted {steps} scroll steps");
+            }
+        }
+    }
+
+    #[test]
+    fn validates_input_relay_frames() {
+        assert!(valid_edge("left"));
+        assert!(valid_edge("right"));
+        assert!(valid_edge("none"));
+        assert!(!valid_edge("center"));
+
+        assert!(matches!(
+            input_relay_frame("uc-1", &InputRelayEvent::Motion { dx: 1.5, dy: -2.0 }),
+            Ok(Frame::PointerMotion { .. })
+        ));
+        assert!(
+            input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Motion {
+                    dx: f32::NAN,
+                    dy: 0.0
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Motion {
+                    dx: 50_000.0,
+                    dy: 0.0
+                }
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Button {
+                    button: 0x110,
+                    pressed: true
+                }
+            ),
+            Ok(Frame::PointerButton { .. })
+        ));
+        assert!(
+            input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Button {
+                    button: 0,
+                    pressed: true
+                }
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Axis {
+                    axis: PointerAxis::Vertical,
+                    steps: -3
+                }
+            ),
+            Ok(Frame::PointerAxis { .. })
+        ));
+        assert!(
+            input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Axis {
+                    axis: PointerAxis::Vertical,
+                    steps: 0
+                }
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Key {
+                    keycode: 30,
+                    pressed: true
+                }
+            ),
+            Ok(Frame::KeyboardKey { .. })
+        ));
+        assert!(
+            input_relay_frame(
+                "uc-1",
+                &InputRelayEvent::Key {
+                    keycode: 0,
+                    pressed: true
+                }
+            )
+            .is_err()
+        );
+        assert!(input_relay_frame("", &InputRelayEvent::Motion { dx: 1.0, dy: 1.0 }).is_err());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_peer_connection_only_cleans_its_input_sessions() {
+        let (old_tx, _old_rx) = tokio::sync::mpsc::channel::<Frame>(1);
+        let (new_tx, _new_rx) = tokio::sync::mpsc::channel::<Frame>(1);
+        let mut sessions = HashMap::from([
+            (
+                ("peer".to_string(), "old-session".to_string()),
+                InputSession {
+                    status: InputSessionStatus::IncomingActive,
+                    connection_id: 1,
+                    control_tx: old_tx,
+                },
+            ),
+            (
+                ("peer".to_string(), "new-session".to_string()),
+                InputSession {
+                    status: InputSessionStatus::IncomingPending,
+                    connection_id: 2,
+                    control_tx: new_tx,
+                },
+            ),
+        ]);
+
+        assert_eq!(
+            remove_input_sessions_for_connection(&mut sessions, "peer", 1),
+            vec!["old-session"]
+        );
+        assert!(!sessions.contains_key(&("peer".to_string(), "old-session".to_string())));
+        assert_eq!(
+            sessions
+                .get(&("peer".to_string(), "new-session".to_string()))
+                .map(|session| session.connection_id),
+            Some(2)
+        );
     }
 }

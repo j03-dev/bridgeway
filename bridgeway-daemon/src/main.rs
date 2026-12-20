@@ -9,6 +9,7 @@ use std::time::Duration;
 mod clipboard;
 
 use bridgeway_daemon::cast::CastManager;
+use bridgeway_daemon::input_control::{InputControlManager, UcMeshEvent};
 use bridgeway_daemon::{BUS_NAME, ClipboardStatus, Daemon, INTERFACE, OBJECT_PATH};
 use bridgeway_goa::{Account, active_account};
 use bridgeway_identity::{TrustStore, load_or_create_identity};
@@ -68,9 +69,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let peers = Arc::new(RwLock::new(HashMap::new()));
-    let edges = Arc::new(Mutex::new(HashMap::new()));
+    let loaded_edges = bridgeway_daemon::edges::load_edges().await;
+    let edges = Arc::new(Mutex::new(loaded_edges.clone()));
+    for (device_id, edge) in &loaded_edges {
+        if device_id == &identity.device_id {
+            continue;
+        }
+        if let Err(err) = mesh.set_edge(device_id, edge).await {
+            tracing::warn!("cannot restore edge assignment for {device_id}: {err}");
+        }
+    }
     let clipboard_status = Arc::new(RwLock::new(ClipboardStatus::default()));
     let casts = CastManager::new(mesh.clone());
+    let bus_slot = Arc::new(std::sync::OnceLock::new());
+    let input_control = InputControlManager::start(mesh.clone(), edges.clone(), bus_slot.clone());
     if let Some(sync) = sync.clone() {
         spawn_sync_loop(sync, trust.clone(), sync_notify.clone());
     }
@@ -89,6 +101,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         mesh: mesh.clone(),
         casts: casts.clone(),
         clipboard: clipboard_status.clone(),
+        input_control: input_control.clone(),
     };
 
     let conn = zbus::connection::Builder::session()
@@ -96,7 +109,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .serve_at(OBJECT_PATH, daemon)
         .build()
         .await?;
+    let _ = bus_slot.set(conn.clone());
     casts.set_bus_connection(conn.clone());
+    input_control.edges_changed().await;
 
     let (clipboard_mesh_tx, clipboard_mesh_rx) = mpsc::channel(128);
     spawn_mesh_events(
@@ -106,6 +121,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         sync_notify,
         clipboard_mesh_tx,
         casts.clone(),
+        input_control,
     );
     clipboard::spawn(mesh.clone(), clipboard_mesh_rx, clipboard_status.clone());
 
@@ -163,6 +179,7 @@ fn spawn_mesh_events(
     sync_notify: Arc<Notify>,
     clipboard_tx: mpsc::Sender<clipboard::ClipboardMeshEvent>,
     casts: CastManager,
+    input_control: InputControlManager,
 ) {
     tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
@@ -199,6 +216,9 @@ fn spawn_mesh_events(
                     {
                         tracing::warn!("failed to emit DeviceStatusChanged: {err}");
                     }
+                    // Only keep Universal Control barriers for edges whose
+                    // assigned peer is currently online.
+                    input_control.peers_changed().await;
                 }
                 MeshEvent::IncomingFile(file) => {
                     let local_path = file.local_path.to_string_lossy().to_string();
@@ -261,6 +281,31 @@ fn spawn_mesh_events(
                 MeshEvent::MediaChunk(chunk) => casts.handle_media_chunk(chunk).await,
                 MeshEvent::MediaStreamEnded(ended) => casts.handle_media_ended(ended).await,
                 MeshEvent::CastInputEvent(event) => casts.handle_input_event(event).await,
+                MeshEvent::EdgeAssignment(event) => {
+                    input_control
+                        .forward_mesh_event(UcMeshEvent::EdgeAssignment(event))
+                        .await
+                }
+                MeshEvent::InputHandoff(event) => {
+                    input_control
+                        .forward_mesh_event(UcMeshEvent::Handoff(event))
+                        .await
+                }
+                MeshEvent::InputHandoffAnswer(event) => {
+                    input_control
+                        .forward_mesh_event(UcMeshEvent::Answer(event))
+                        .await
+                }
+                MeshEvent::InputReleased(event) => {
+                    input_control
+                        .forward_mesh_event(UcMeshEvent::Released(event))
+                        .await
+                }
+                MeshEvent::InputRelay(event) => {
+                    input_control
+                        .forward_mesh_event(UcMeshEvent::Relay(event))
+                        .await
+                }
             }
         }
     });

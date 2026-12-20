@@ -1,5 +1,6 @@
 //! `bridgewayctl` — inspect the Bridgeway daemon over session D-Bus.
-//! Works on niri and any other Wayland compositor without GNOME Shell.
+//! Primary desktop target is GNOME Shell; this CLI is also the headless
+//! fallback for niri and any other Wayland compositor without Shell integration.
 
 use std::path::PathBuf;
 
@@ -47,6 +48,24 @@ enum Command {
     },
     /// Stop an active window cast by session ID.
     Stop { session_id: String },
+    /// Universal Control: status, release, or assign screen edges.
+    Uc {
+        #[command(subcommand)]
+        command: UcCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum UcCommand {
+    /// Show the Universal Control state.
+    Status,
+    /// Release the active input session (or a specific session ID).
+    Release {
+        #[arg(default_value = "")]
+        session_id: String,
+    },
+    /// Assign a local screen edge to a device (left|right|top|bottom|none).
+    Edge { device: String, edge: String },
 }
 
 #[tokio::main]
@@ -75,6 +94,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             print_devices(&proxy).await?;
             print_clipboard_summary(&proxy).await?;
+            print_input_control_summary(&proxy).await?;
         }
         Command::Devices => print_devices(&proxy).await?,
         Command::Clipboard => print_clipboard_details(&proxy).await?,
@@ -124,8 +144,51 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             println!("stopped cast session {session_id}");
         }
+        Command::Uc { command } => match command {
+            UcCommand::Status => print_input_control_details(&proxy).await?,
+            UcCommand::Release { session_id } => {
+                let reply = proxy
+                    .call_method("ReleaseInputSession", &(session_id.as_str(),))
+                    .await?;
+                let released: bool = reply.body().deserialize()?;
+                if released {
+                    if session_id.is_empty() {
+                        println!("released active input session");
+                    } else {
+                        println!("released input session {session_id}");
+                    }
+                } else {
+                    println!("no matching active input session");
+                }
+            }
+            UcCommand::Edge { device, edge } => {
+                let (device_id, name) = resolve_known_device(&proxy, &device).await?;
+                proxy
+                    .call_method("SetDeviceEdge", &(device_id.as_str(), edge.as_str()))
+                    .await?;
+                if edge == "none" {
+                    println!("cleared local edge assignment for {name} ({device_id})");
+                } else {
+                    println!("assigned local {edge} screen edge to {name} ({device_id})");
+                }
+            }
+        },
     }
     Ok(())
+}
+
+fn device_matches(id: &str, name: &str, query: &str) -> bool {
+    if id == query {
+        return true;
+    }
+    if name.is_empty() {
+        return false;
+    }
+    name.eq_ignore_ascii_case(query)
+        || name
+            .split('.')
+            .next()
+            .is_some_and(|short| short.eq_ignore_ascii_case(query))
 }
 
 async fn resolve_target(
@@ -134,29 +197,32 @@ async fn resolve_target(
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     let reply = proxy.call_method("GetAccountDevices", &()).await?;
     let devices: Vec<(String, String, bool, bool, String)> = reply.body().deserialize()?;
-    let matches = |id: &str, name: &str| {
-        if id == query {
-            return true;
-        }
-        if name.is_empty() {
-            return false;
-        }
-        name.eq_ignore_ascii_case(query)
-            || name
-                .split('.')
-                .next()
-                .is_some_and(|short| short.eq_ignore_ascii_case(query))
-    };
     if let Some((id, name, true, _, _)) = devices
         .iter()
-        .find(|(id, name, online, _, _)| *online && matches(id, name))
+        .find(|(id, name, online, _, _)| *online && device_matches(id, name, query))
     {
         return Ok((id.clone(), name.clone()));
     }
-    if let Some((id, name, false, _, _)) =
-        devices.iter().find(|(id, name, _, _, _)| matches(id, name))
+    if let Some((id, name, false, _, _)) = devices
+        .iter()
+        .find(|(id, name, _, _, _)| device_matches(id, name, query))
     {
         return Err(format!("device {id} ({name}) is offline").into());
+    }
+    Err(format!("no known device matches {query:?}; run `bridgewayctl devices`").into())
+}
+
+async fn resolve_known_device(
+    proxy: &zbus::Proxy<'_>,
+    query: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let reply = proxy.call_method("GetAccountDevices", &()).await?;
+    let devices: Vec<(String, String, bool, bool, String)> = reply.body().deserialize()?;
+    if let Some((id, name, _, _, _)) = devices
+        .iter()
+        .find(|(id, name, _, _, _)| device_matches(id, name, query))
+    {
+        return Ok((id.clone(), name.clone()));
     }
     Err(format!("no known device matches {query:?}; run `bridgewayctl devices`").into())
 }
@@ -184,6 +250,44 @@ async fn print_clipboard_summary(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (backend, _, _, _) = print_clipboard_status(proxy).await?;
     println!("clipboard: {backend}");
+    Ok(())
+}
+
+async fn fetch_input_control_status(
+    proxy: &zbus::Proxy<'_>,
+) -> Result<(String, String, String, String, String), Box<dyn std::error::Error>> {
+    let reply = proxy.call_method("GetInputControlStatus", &()).await?;
+    let status: (String, String, String, String, String) = reply.body().deserialize()?;
+    Ok(status)
+}
+
+async fn print_input_control_summary(
+    proxy: &zbus::Proxy<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (state, _, _, _, _) = fetch_input_control_status(proxy).await?;
+    println!("input control: {state}");
+    Ok(())
+}
+
+async fn print_input_control_details(
+    proxy: &zbus::Proxy<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (state, peer, edge, session_id, detail) = fetch_input_control_status(proxy).await?;
+    println!("state: {state}");
+    println!("peer: {}", if peer.is_empty() { "none" } else { &peer });
+    println!("edge: {}", if edge.is_empty() { "none" } else { &edge });
+    println!(
+        "session: {}",
+        if session_id.is_empty() {
+            "none"
+        } else {
+            &session_id
+        }
+    );
+    println!(
+        "detail: {}",
+        if detail.is_empty() { "none" } else { &detail }
+    );
     Ok(())
 }
 
@@ -257,6 +361,68 @@ mod tests {
         assert!(matches!(
             stop.command,
             Some(Command::Stop { session_id }) if session_id == "cast-session"
+        ));
+    }
+
+    #[test]
+    fn matches_edge_targets_by_id_or_complete_hostname_labels() {
+        let id = "abc123";
+        let hostname = "Workstation.local";
+        for query in [id, "WORKSTATION.LOCAL", "workstation"] {
+            assert!(super::device_matches(id, hostname, query), "{query}");
+        }
+        for query in ["ABC123", "work", "workstation.example", ""] {
+            assert!(!super::device_matches(id, hostname, query), "{query}");
+        }
+        assert!(super::device_matches(id, "", id));
+        assert!(!super::device_matches(id, "", ""));
+    }
+
+    #[test]
+    fn parses_release_without_a_session_as_the_active_session_request() {
+        let cli = Cli::try_parse_from(["bridgewayctl", "uc", "release"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Uc {
+                command: super::UcCommand::Release { session_id }
+            }) if session_id.is_empty()
+        ));
+    }
+
+    #[test]
+    fn rejects_an_edge_command_without_the_edge_argument() {
+        let error = Cli::try_parse_from(["bridgewayctl", "uc", "edge", "Laptop-B"])
+            .err()
+            .expect("edge command requires both a device and an edge");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn parses_universal_control_commands() {
+        let status = Cli::try_parse_from(["bridgewayctl", "uc", "status"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Some(Command::Uc {
+                command: super::UcCommand::Status
+            })
+        ));
+        let release = Cli::try_parse_from(["bridgewayctl", "uc", "release", "uc-1"]).unwrap();
+        assert!(matches!(
+            release.command,
+            Some(Command::Uc {
+                command: super::UcCommand::Release { session_id }
+            }) if session_id == "uc-1"
+        ));
+        let edge =
+            Cli::try_parse_from(["bridgewayctl", "uc", "edge", "Laptop-B", "right"]).unwrap();
+        assert!(matches!(
+            edge.command,
+            Some(Command::Uc {
+                command: super::UcCommand::Edge { device, edge }
+            }) if device == "Laptop-B" && edge == "right"
         ));
     }
 }

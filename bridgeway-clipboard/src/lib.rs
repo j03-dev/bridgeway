@@ -12,9 +12,9 @@
 //! - **xclip** (`xclip` over X11/XWayland): preferred when `DISPLAY` is set.
 //!   It avoids the transient `xdg_toplevel` window that `wl-paste` creates on
 //!   GNOME (which shows up as a blinking `wl-clipboard` app in the dock).
-//! - **wl-clipboard** (`wl-paste`/`wl-copy`): works on niri and GNOME Wayland
+//! - **wl-clipboard** (`wl-paste`/`wl-copy`): works on GNOME and niri Wayland
 //!   without a portal permission dialog. Local changes are watched with
-//!   `wl-paste --watch` when the compositor supports `data-control` (niri),
+//!   `wl-paste --watch` when the compositor supports `data-control` (niri, sway),
 //!   and fall back to polling on compositors that do not (GNOME/Mutter).
 //! - **File store**: last-resort fallback with no external tools. A snapshot is
 //!   stored under `~/.local/share/bridgeway/clipboard/` (override with
