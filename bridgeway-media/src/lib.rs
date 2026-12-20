@@ -8,8 +8,8 @@ use std::process::Stdio;
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::remote_desktop::{
     Axis, DeviceType, KeyState, NotifyKeyboardKeysymOptions, NotifyPointerAxisDiscreteOptions,
-    NotifyPointerButtonOptions, NotifyPointerMotionAbsoluteOptions, RemoteDesktop,
-    SelectDevicesOptions, StartOptions,
+    NotifyPointerButtonOptions, NotifyPointerMotionAbsoluteOptions, NotifyPointerMotionOptions,
+    RemoteDesktop, SelectDevicesOptions, StartOptions,
 };
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
@@ -104,6 +104,8 @@ pub struct RemoteInputSession {
     crop_top: u32,
     width: u32,
     height: u32,
+    absolute_motion_supported: bool,
+    last_pointer_norm: Option<(f32, f32)>,
 }
 
 impl RemoteInputSession {
@@ -160,6 +162,8 @@ impl RemoteInputSession {
             crop_top: info.crop_top,
             width: info.width,
             height: info.height,
+            absolute_motion_supported: true,
+            last_pointer_norm: None,
         })
     }
 
@@ -168,7 +172,7 @@ impl RemoteInputSession {
     }
 
     pub async fn inject(
-        &self,
+        &mut self,
         event_type: bridgeway_proto::InputEventType,
         x_norm: f32,
         y_norm: f32,
@@ -191,21 +195,48 @@ impl RemoteInputSession {
                         "pointer access was denied".to_string(),
                     ));
                 }
-                let (x, y) = stream_pointer_coordinates(
-                    x_norm,
-                    y_norm,
-                    self.crop_left,
-                    self.crop_top,
-                    self.width,
-                    self.height,
-                );
+                let previous = self.last_pointer_norm;
+                self.last_pointer_norm = Some((x_norm, y_norm));
+                if self.absolute_motion_supported {
+                    let (x, y) = stream_pointer_coordinates(
+                        x_norm,
+                        y_norm,
+                        self.crop_left,
+                        self.crop_top,
+                        self.width,
+                        self.height,
+                    );
+                    match self
+                        .remote
+                        .notify_pointer_motion_absolute(
+                            &self.session,
+                            self.pipewire_node_id,
+                            x,
+                            y,
+                            NotifyPointerMotionAbsoluteOptions::default(),
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            self.absolute_motion_supported = false;
+                            tracing::warn!(
+                                "absolute pointer motion rejected by portal ({err}); falling back to relative pointer motion"
+                            );
+                        }
+                    }
+                }
+                let Some((dx, dy)) =
+                    relative_pointer_delta(previous, (x_norm, y_norm), self.width, self.height)
+                else {
+                    return Ok(());
+                };
                 self.remote
-                    .notify_pointer_motion_absolute(
+                    .notify_pointer_motion(
                         &self.session,
-                        self.pipewire_node_id,
-                        x,
-                        y,
-                        NotifyPointerMotionAbsoluteOptions::default(),
+                        dx,
+                        dy,
+                        NotifyPointerMotionOptions::default(),
                     )
                     .await
                     .map_err(|err| MediaError::InputUnavailable(err.to_string()))
@@ -471,9 +502,25 @@ fn stream_pointer_coordinates(
     width: u32,
     height: u32,
 ) -> (f64, f64) {
-    let x = f64::from(crop_left) + f64::from(x_norm.clamp(0.0, 1.0)) * f64::from(width.max(1));
-    let y = f64::from(crop_top) + f64::from(y_norm.clamp(0.0, 1.0)) * f64::from(height.max(1));
+    let max_x = f64::from(width.saturating_sub(1));
+    let max_y = f64::from(height.saturating_sub(1));
+    let x = f64::from(crop_left) + f64::from(x_norm.clamp(0.0, 1.0)) * max_x;
+    let y = f64::from(crop_top) + f64::from(y_norm.clamp(0.0, 1.0)) * max_y;
     (x, y)
+}
+
+fn relative_pointer_delta(
+    previous: Option<(f32, f32)>,
+    current: (f32, f32),
+    width: u32,
+    height: u32,
+) -> Option<(f64, f64)> {
+    let (prev_x, prev_y) = previous?;
+    let dx = (f64::from(current.0.clamp(0.0, 1.0)) - f64::from(prev_x.clamp(0.0, 1.0)))
+        * f64::from(width.max(1));
+    let dy = (f64::from(current.1.clamp(0.0, 1.0)) - f64::from(prev_y.clamp(0.0, 1.0)))
+        * f64::from(height.max(1));
+    ((dx.abs() >= f64::EPSILON) || (dy.abs() >= f64::EPSILON)).then_some((dx, dy))
 }
 
 fn ensure_capture_source_available(
@@ -1035,12 +1082,28 @@ mod tests {
     #[test]
     fn maps_normalized_pointer_into_cropped_stream_coordinates() {
         assert_eq!(
-            super::stream_pointer_coordinates(0.5, 0.25, 24, 36, 1200, 800),
+            super::stream_pointer_coordinates(0.5, 0.25, 24, 36, 1201, 801),
             (624.0, 236.0)
         );
         assert_eq!(
             super::stream_pointer_coordinates(0.0, 1.0, 0, 0, 1920, 1080),
-            (0.0, 1080.0)
+            (0.0, 1079.0)
+        );
+    }
+
+    #[test]
+    fn computes_relative_pointer_delta_from_normalized_samples() {
+        assert_eq!(
+            super::relative_pointer_delta(None, (0.5, 0.5), 1000, 500),
+            None
+        );
+        assert_eq!(
+            super::relative_pointer_delta(Some((0.25, 0.5)), (0.25, 0.5), 1000, 500),
+            None
+        );
+        assert_eq!(
+            super::relative_pointer_delta(Some((0.25, 0.5)), (0.5, 0.25), 1000, 500),
+            Some((250.0, -125.0))
         );
     }
 }

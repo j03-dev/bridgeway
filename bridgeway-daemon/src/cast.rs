@@ -718,7 +718,7 @@ impl CastManager {
         };
         let (error, failed_input) = {
             let mut input = input.lock().await;
-            let Some(remote_input) = input.as_ref() else {
+            let Some(remote_input) = input.as_mut() else {
                 tracing::debug!(
                     "input permission is unavailable for cast {}",
                     event.session_id
