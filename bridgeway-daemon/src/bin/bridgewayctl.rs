@@ -48,7 +48,7 @@ enum Command {
     },
     /// Stop an active window cast by session ID.
     Stop { session_id: String },
-    /// Universal Control: status, release, or assign screen edges.
+    /// Universal Control: enable, disable, show status, release, or assign edges.
     Uc {
         #[command(subcommand)]
         command: UcCommand,
@@ -59,6 +59,10 @@ enum Command {
 enum UcCommand {
     /// Show the Universal Control state.
     Status,
+    /// Enable Universal Control on this PC.
+    Enable,
+    /// Disable Universal Control on this PC.
+    Disable,
     /// Release the active input session (or a specific session ID).
     Release {
         #[arg(default_value = "")]
@@ -146,6 +150,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Uc { command } => match command {
             UcCommand::Status => print_input_control_details(&proxy).await?,
+            UcCommand::Enable | UcCommand::Disable => {
+                let enabled = matches!(command, UcCommand::Enable);
+                let reply = proxy
+                    .call_method("SetInputControlEnabled", &(enabled,))
+                    .await?;
+                let is_enabled: bool = reply.body().deserialize()?;
+                if is_enabled {
+                    println!("Universal Control enabled on this PC");
+                } else if enabled {
+                    println!(
+                        "Universal Control could not be enabled; check `bridgewayctl uc status`"
+                    );
+                } else {
+                    println!("Universal Control disabled on this PC");
+                }
+            }
             UcCommand::Release { session_id } => {
                 let reply = proxy
                     .call_method("ReleaseInputSession", &(session_id.as_str(),))
@@ -407,6 +427,20 @@ mod tests {
             status.command,
             Some(Command::Uc {
                 command: super::UcCommand::Status
+            })
+        ));
+        let enable = Cli::try_parse_from(["bridgewayctl", "uc", "enable"]).unwrap();
+        assert!(matches!(
+            enable.command,
+            Some(Command::Uc {
+                command: super::UcCommand::Enable
+            })
+        ));
+        let disable = Cli::try_parse_from(["bridgewayctl", "uc", "disable"]).unwrap();
+        assert!(matches!(
+            disable.command,
+            Some(Command::Uc {
+                command: super::UcCommand::Disable
             })
         ));
         let release = Cli::try_parse_from(["bridgewayctl", "uc", "release", "uc-1"]).unwrap();
