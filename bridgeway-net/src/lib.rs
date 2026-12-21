@@ -249,6 +249,8 @@ pub enum NetError {
     Identity(#[from] bridgeway_identity::IdentityError),
     #[error("configuration error: {0}")]
     Config(String),
+    #[error("peer rejected: {0}")]
+    PeerRejected(String),
     #[error("file transfer error: {0}")]
     Transfer(String),
     #[error("clipboard error: {0}")]
@@ -1395,7 +1397,8 @@ fn spawn_accept_loop(
                     Ok(conn) => {
                         tracing::debug!("accepted connection from {}", conn.remote_address());
                         if let Err(err) =
-                            handle_connection(conn, None, false, config, state, tx.clone()).await
+                            handle_connection(conn, None, false, config, state, tx.clone(), None)
+                                .await
                         {
                             tracing::debug!("inbound peer connection ended: {err}");
                         }
@@ -1527,7 +1530,7 @@ fn spawn_browse_loop(
                                             dial_target_rx,
                                         )
                                         .await
-                                        .map_err(|err| err.to_string());
+                                        .map_err(classify_retry_error);
                                         state.write().await.connecting.remove(&device_id);
                                         Some(outcome)
                                     }
@@ -1604,7 +1607,7 @@ async fn run_peer_retry_loop<F, Fut>(
     mut dial: F,
 ) where
     F: FnMut(SocketAddr, watch::Receiver<Option<SocketAddr>>) -> Fut,
-    Fut: Future<Output = Option<Result<(), String>>>,
+    Fut: Future<Output = Option<Result<(), RetryError>>>,
 {
     let mut attempt = 0u32;
     loop {
@@ -1617,8 +1620,18 @@ async fn run_peer_retry_loop<F, Fut>(
                 attempt = 0;
                 tracing::debug!("connection to {device_id} ended; scheduling reconnect");
             }
-            Some(Err(err)) => {
+            Some(Err(RetryError::Transient(err))) => {
                 tracing::warn!("connection to {device_id} at {addr} failed: {err}");
+            }
+            Some(Err(RetryError::Permanent(err))) => {
+                tracing::warn!(
+                    "connection to {device_id} at {addr} was rejected permanently: {err}; waiting for a changed mDNS target"
+                );
+                if !wait_for_changed_peer_target(&mut target_rx, addr).await {
+                    return;
+                }
+                attempt = 0;
+                continue;
             }
             None => {
                 tracing::debug!("skipping dial to {device_id}; a connection is already active");
@@ -1663,6 +1676,47 @@ async fn run_peer_retry_loop<F, Fut>(
     }
 }
 
+fn classify_retry_error(error: NetError) -> RetryError {
+    match error {
+        NetError::PeerRejected(message) => RetryError::Permanent(message),
+        error => RetryError::Transient(error.to_string()),
+    }
+}
+
+#[derive(Debug)]
+enum RetryError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl From<String> for RetryError {
+    fn from(message: String) -> Self {
+        Self::Transient(message)
+    }
+}
+
+impl From<&str> for RetryError {
+    fn from(message: &str) -> Self {
+        Self::Transient(message.to_string())
+    }
+}
+
+async fn wait_for_changed_peer_target(
+    target_rx: &mut watch::Receiver<Option<SocketAddr>>,
+    previous: SocketAddr,
+) -> bool {
+    loop {
+        if target_rx.changed().await.is_err() {
+            return false;
+        }
+        match *target_rx.borrow_and_update() {
+            None => return false,
+            Some(current) if current != previous => return true,
+            Some(_) => {}
+        }
+    }
+}
+
 fn reconnect_delay(
     attempt: u32,
     entropy: u64,
@@ -1701,7 +1755,16 @@ async fn dial_and_handle(
         return Ok(());
     };
     tracing::debug!("connected to {expected_device_id} at {addr}");
-    handle_connection(conn, Some(expected_device_id), true, config, state, tx).await
+    handle_connection(
+        conn,
+        Some(expected_device_id),
+        true,
+        config,
+        state,
+        tx,
+        Some((target_rx, addr)),
+    )
+    .await
 }
 
 async fn connect_or_target_change<T, E, F>(
@@ -1714,8 +1777,9 @@ where
 {
     tokio::pin!(connecting);
     tokio::select! {
-        result = &mut connecting => result.map(Some),
+        biased;
         _ = wait_for_peer_target_change(target_rx, addr) => Ok(None),
+        result = &mut connecting => result.map(Some),
     }
 }
 
@@ -1737,10 +1801,11 @@ async fn handle_connection(
     config: MeshConfig,
     state: Arc<RwLock<MeshState>>,
     tx: mpsc::Sender<MeshEvent>,
+    dial_target: Option<(watch::Receiver<Option<SocketAddr>>, SocketAddr)>,
 ) -> Result<(), NetError> {
     let connection_id = conn.stable_id();
     let peer_fp = peer_fingerprint(&conn)
-        .ok_or_else(|| NetError::Config("peer presented no certificate".to_string()))?;
+        .ok_or_else(|| NetError::PeerRejected("peer presented no certificate".to_string()))?;
 
     tracing::debug!("peer certificate fingerprint {peer_fp}");
     let (mut send, mut recv) = if dialer {
@@ -1763,7 +1828,17 @@ async fn handle_connection(
     write_frame(&mut send, &hello).await?;
     tracing::debug!("sent hello, waiting for peer hello");
 
-    let frame: Frame = read_frame(&mut recv).await?;
+    let frame: Frame = if let Some((mut target_rx, addr)) = dial_target {
+        match connect_or_target_change(read_frame(&mut recv), &mut target_rx, addr).await? {
+            Some(frame) => frame,
+            None => {
+                conn.close(quinn::VarInt::from_u32(0), b"peer target changed");
+                return Ok(());
+            }
+        }
+    } else {
+        read_frame(&mut recv).await?
+    };
     tracing::debug!("received peer hello");
     let Frame::Hello {
         device_id,
@@ -1774,12 +1849,14 @@ async fn handle_connection(
     } = frame
     else {
         conn.close(quinn::VarInt::from_u32(1), b"expected hello");
-        return Err(NetError::Config("first frame was not Hello".to_string()));
+        return Err(NetError::PeerRejected(
+            "first frame was not Hello".to_string(),
+        ));
     };
 
     if device_id == config.identity.device_id {
         conn.close(quinn::VarInt::from_u32(1), b"self connection");
-        return Err(NetError::Config("connected to ourselves".to_string()));
+        return Err(NetError::PeerRejected("connected to ourselves".to_string()));
     }
     if !beacon_is_valid(&peer_token, &config.account_fingerprint) {
         conn.close(quinn::VarInt::from_u32(1), b"invalid beacon");
@@ -1789,14 +1866,14 @@ async fn handle_connection(
     }
     if declared_fp != peer_fp {
         conn.close(quinn::VarInt::from_u32(1), b"certificate mismatch");
-        return Err(NetError::Config(format!(
+        return Err(NetError::PeerRejected(format!(
             "declared certificate fingerprint does not match TLS peer for {device_id}"
         )));
     }
     if let Some(expected) = expected_device_id.as_deref() {
         if expected != device_id {
             conn.close(quinn::VarInt::from_u32(1), b"unexpected peer");
-            return Err(NetError::Config(format!(
+            return Err(NetError::PeerRejected(format!(
                 "expected {expected}, got {device_id}"
             )));
         }
@@ -1806,7 +1883,7 @@ async fn handle_connection(
         let mut trust = config.trust.lock().await;
         if trust.is_revoked(&device_id) {
             conn.close(quinn::VarInt::from_u32(1), b"device revoked");
-            return Err(NetError::Config(format!(
+            return Err(NetError::PeerRejected(format!(
                 "device {device_id} is explicitly revoked"
             )));
         }
@@ -1816,7 +1893,7 @@ async fn handle_connection(
             .any(|entry| entry.device_id == device_id && entry.sha256_cert_fingerprint != peer_fp);
         if conflicting {
             conn.close(quinn::VarInt::from_u32(1), b"key changed");
-            return Err(NetError::Config(format!(
+            return Err(NetError::PeerRejected(format!(
                 "certificate changed for already-trusted device {device_id}"
             )));
         }
@@ -1827,7 +1904,7 @@ async fn handle_connection(
             TrustOutcome::Updated => {}
             TrustOutcome::RejectedRevoked => {
                 conn.close(quinn::VarInt::from_u32(1), b"device revoked");
-                return Err(NetError::Config(format!(
+                return Err(NetError::PeerRejected(format!(
                     "device {device_id} is explicitly revoked"
                 )));
             }
@@ -3247,8 +3324,9 @@ mod cast_tests {
 #[cfg(test)]
 mod reconnect_tests {
     use super::{
-        MeshState, begin_peer_dial, cancel_peer_supervisor, connect_or_target_change,
-        reconnect_delay, run_peer_retry_loop, update_peer_supervisor,
+        MeshState, NetError, RetryError, begin_peer_dial, cancel_peer_supervisor,
+        classify_retry_error, connect_or_target_change, reconnect_delay, run_peer_retry_loop,
+        update_peer_supervisor,
     };
     use std::collections::HashMap;
     use std::net::SocketAddr;
@@ -3277,6 +3355,18 @@ mod reconnect_tests {
         assert!(second_high <= Duration::from_millis(24));
         assert!(capped <= max);
         assert!(capped >= Duration::from_millis(32));
+    }
+
+    #[test]
+    fn retry_classifier_only_pauses_permanent_peer_rejections() {
+        assert!(matches!(
+            classify_retry_error(NetError::PeerRejected("device is revoked".to_string())),
+            RetryError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_retry_error(NetError::Config("invalid beacon token".to_string())),
+            RetryError::Transient(_)
+        ));
     }
 
     #[tokio::test]
@@ -3351,7 +3441,7 @@ mod reconnect_tests {
                 let attempt_tx = attempt_tx.clone();
                 async move {
                     let _ = attempt_tx.send(addr).await;
-                    Some(Err("connection failed".to_string()))
+                    Some(Err("connection failed".into()))
                 }
             },
         ));
@@ -3382,7 +3472,7 @@ mod reconnect_tests {
                 let attempt_tx = attempt_tx.clone();
                 async move {
                     let _ = attempt_tx.send(addr).await;
-                    Some(Err("connection refused".to_string()))
+                    Some(Err("connection refused".into()))
                 }
             },
         ));
@@ -3400,6 +3490,46 @@ mod reconnect_tests {
         timeout(Duration::from_secs(1), task)
             .await
             .expect("removed peer supervisor did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn permanent_rejection_waits_for_a_new_target_instead_of_retrying() {
+        let old = address(2051);
+        let new = address(2052);
+        let (target_tx, target_rx) = tokio::sync::watch::channel(Some(old));
+        let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_peer_retry_loop(
+            "peer".to_string(),
+            target_rx,
+            Duration::from_millis(2),
+            Duration::from_millis(8),
+            move |addr, _| {
+                attempt_tx.send(addr).unwrap();
+                std::future::ready(Some(Err(RetryError::Permanent(
+                    "device is explicitly revoked".to_string(),
+                ))))
+            },
+        ));
+
+        assert_eq!(attempt_rx.recv().await, Some(old));
+        assert!(
+            timeout(Duration::from_millis(20), attempt_rx.recv())
+                .await
+                .is_err()
+        );
+
+        target_tx.send_replace(Some(new));
+        assert_eq!(
+            timeout(Duration::from_secs(1), attempt_rx.recv())
+                .await
+                .unwrap(),
+            Some(new)
+        );
+        target_tx.send_replace(None);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
             .unwrap();
     }
 
@@ -3449,7 +3579,7 @@ mod reconnect_tests {
             Duration::from_secs(10),
             move |addr, _| {
                 attempt_tx.send(addr).unwrap();
-                std::future::ready(Some(Err("connection refused".to_string())))
+                std::future::ready(Some(Err("connection refused".into())))
             },
         ));
 
@@ -3476,6 +3606,25 @@ mod reconnect_tests {
         assert_eq!(
             attempt_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+
+    #[tokio::test]
+    async fn address_change_cancels_a_pending_peer_hello_read() {
+        let old = address(2251);
+        let new = address(2252);
+        let (target_tx, mut target_rx) = tokio::sync::watch::channel(Some(old));
+        let hello_read = std::future::pending::<Result<(), std::io::Error>>();
+        let pending_hello = connect_or_target_change(hello_read, &mut target_rx, old);
+        tokio::pin!(pending_hello);
+
+        target_tx.send_replace(Some(new));
+        assert_eq!(
+            timeout(Duration::from_secs(1), &mut pending_hello)
+                .await
+                .unwrap()
+                .unwrap(),
+            None
         );
     }
 
@@ -3544,7 +3693,7 @@ mod reconnect_tests {
                 let attempt_tx = attempt_tx.clone();
                 async move {
                     let _ = attempt_tx.send(addr).await;
-                    Some(Err("connection refused".to_string()))
+                    Some(Err("connection refused".into()))
                 }
             },
         ));
@@ -3582,7 +3731,7 @@ mod reconnect_tests {
                             let _ = wait.await;
                         }
                     }
-                    Some(Err("connection failed".to_string()))
+                    Some(Err("connection failed".into()))
                 }
             },
         ));

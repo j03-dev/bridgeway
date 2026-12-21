@@ -498,9 +498,9 @@ dbus-run-session -- bash -lc '
    sharing, Bridgeway releases the handoff and disables Universal Control.
    After the peer returns or sharing is stopped, click **Enable Universal
    Control** again on the affected PC; this explicitly retries portal setup.
-   No terminal command or daemon restart should be needed. If GNOME cancels
-   the portal request, check `bridgewayctl uc status` and click the button to
-   retry.
+   In niri or a headless session, use `bridgewayctl uc enable` on the affected
+   PC instead. No daemon restart should be needed. If GNOME cancels the portal
+   request, check `bridgewayctl uc status` and click the button to retry.
    A discovered peer is retried automatically after a QUIC disconnect with
    bounded backoff; persisted edges remain configured but capture stays off
    until the user enables Universal Control again. If a handoff's peer

@@ -37,6 +37,7 @@ const FIRST_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDOFF_OFFER_TIMEOUT: Duration = Duration::from_secs(1);
 const LOCAL_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_INPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn new_session_id() -> String {
     let now = SystemTime::now()
@@ -232,6 +233,30 @@ fn is_invalid_remote_session_error(error: &MediaError) -> bool {
         .to_string()
         .to_ascii_lowercase()
         .contains("invalid session")
+}
+
+fn disable_detail(reason: Option<&str>, cleanup_error: Option<&str>) -> Option<String> {
+    match (reason, cleanup_error) {
+        (Some(reason), Some(error)) => Some(format!("{reason}; cleanup also failed: {error}")),
+        (Some(reason), None) => Some(reason.to_string()),
+        (None, Some(error)) => Some(error.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn should_retry_unavailable(
+    enabled: bool,
+    retry_unavailable: bool,
+    has_source_error: bool,
+) -> bool {
+    enabled && retry_unavailable && has_source_error
+}
+
+async fn bounded_input_release<F>(timeout: Duration, release: F) -> bool
+where
+    F: Future<Output = ()>,
+{
+    tokio::time::timeout(timeout, release).await.is_ok()
 }
 
 fn assigned_peer_disconnected(
@@ -625,7 +650,11 @@ impl Coordinator {
             Vec::new()
         };
         let needs_reconfigure = desired != self.configured_edges
-            || (retry_unavailable && self.source_error().is_some());
+            || should_retry_unavailable(
+                self.enabled.load(Ordering::Acquire),
+                retry_unavailable,
+                self.source_error().is_some(),
+            );
         let outgoing_peer_offline = self
             .outgoing
             .as_ref()
@@ -637,8 +666,10 @@ impl Coordinator {
             self.configured_edges = desired.clone();
             self.generation = self.generation.wrapping_add(1);
             self.source_starting = false;
-            self.source_unavailable = None;
-            self.source_release_error = None;
+            if self.enabled.load(Ordering::Acquire) {
+                self.source_unavailable = None;
+                self.source_release_error = None;
+            }
         }
         if let Some(outgoing) = self.outgoing.take() {
             self.cleanup_outgoing(outgoing).await;
@@ -760,13 +791,7 @@ impl Coordinator {
             });
         }
         self.source_release_error = None;
-        if let Some(reason) = reason {
-            self.source_unavailable = Some(reason);
-        } else if let Some(error) = cleanup_error {
-            self.source_unavailable = Some(error);
-        } else {
-            self.source_unavailable = None;
-        }
+        self.source_unavailable = disable_detail(reason.as_deref(), cleanup_error.as_deref());
         self.sync_status().await;
     }
 
@@ -1469,21 +1494,38 @@ impl Coordinator {
     }
 
     async fn release_pressed_input(&mut self, incoming: IncomingSession) {
-        let Some(injector) = self.injector.as_mut() else {
-            return;
-        };
         let mut keys: Vec<u32> = incoming.keys_pressed.into_iter().collect();
         keys.sort_unstable();
-        for keycode in keys {
-            if let Err(err) = injector.inject_keycode(keycode, false).await {
-                tracing::debug!("Universal Control: failed to release key {keycode}: {err}");
-            }
-        }
         let mut buttons: Vec<u32> = incoming.buttons_pressed.into_iter().collect();
         buttons.sort_unstable();
-        for button in buttons {
-            if let Err(err) = injector.inject_button(button, false).await {
-                tracing::debug!("Universal Control: failed to release button {button}: {err}");
+        let completed = {
+            let Some(injector) = self.injector.as_mut() else {
+                return;
+            };
+            bounded_input_release(REMOTE_INPUT_RELEASE_TIMEOUT, async {
+                for keycode in keys {
+                    if let Err(err) = injector.inject_keycode(keycode, false).await {
+                        tracing::debug!(
+                            "Universal Control: failed to release key {keycode}: {err}"
+                        );
+                    }
+                }
+                for button in buttons {
+                    if let Err(err) = injector.inject_button(button, false).await {
+                        tracing::debug!(
+                            "Universal Control: failed to release button {button}: {err}"
+                        );
+                    }
+                }
+            })
+            .await
+        };
+        if !completed {
+            tracing::warn!(
+                "Universal Control: releasing pressed input exceeded {REMOTE_INPUT_RELEASE_TIMEOUT:?}; discarding the RemoteDesktop session"
+            );
+            if let Some(injector) = self.injector.take() {
+                self.discard_injector(injector);
             }
         }
     }
@@ -1681,11 +1723,13 @@ fn release_cursor_position(
 #[cfg(test)]
 mod tests {
     use super::{
-        HandoffTimeoutPhase, LOCAL_RELEASE_TIMEOUT, OutgoingSession, SOURCE_STOP_TIMEOUT,
-        SourceCommand, SourceForwardAction, SourceHandle, UcCommand, assigned_edges_for,
-        assigned_peer_disconnected, capture_input_to_relay, cleanup_disconnected_outgoing,
+        HandoffTimeoutPhase, LOCAL_RELEASE_TIMEOUT, OutgoingSession, REMOTE_INPUT_RELEASE_TIMEOUT,
+        SOURCE_STOP_TIMEOUT, SourceCommand, SourceForwardAction, SourceHandle, UcCommand,
+        assigned_edges_for, assigned_peer_disconnected, bounded_input_release,
+        capture_input_to_relay, cleanup_disconnected_outgoing, disable_detail,
         handoff_timeout_expired, is_invalid_remote_session_error, is_local_release_shortcut,
         is_return_edge, next_source_forward_action, release_cursor_position,
+        should_retry_unavailable,
     };
     use bridgeway_media::{CaptureInput, CaptureSignal, MediaError};
     use bridgeway_net::InputRelayEvent;
@@ -1706,6 +1750,37 @@ mod tests {
         assert!(!is_invalid_remote_session_error(
             &MediaError::InputUnavailable("invalid pointer button code".to_string())
         ));
+    }
+
+    #[test]
+    fn disable_status_preserves_reason_and_cleanup_failure() {
+        let detail = disable_detail(
+            Some("peer disconnected"),
+            Some("capture shutdown failed: portal timed out"),
+        )
+        .unwrap();
+
+        assert!(detail.contains("peer disconnected"));
+        assert!(detail.contains("capture shutdown failed: portal timed out"));
+    }
+
+    #[test]
+    fn disabled_universal_control_does_not_retry_or_clear_unavailable_reason() {
+        assert!(!should_retry_unavailable(false, true, true));
+        assert!(should_retry_unavailable(true, true, true));
+        assert!(!should_retry_unavailable(true, false, true));
+        assert!(!should_retry_unavailable(true, true, false));
+    }
+
+    #[tokio::test]
+    async fn remote_input_release_is_bounded() {
+        let completed = bounded_input_release(
+            REMOTE_INPUT_RELEASE_TIMEOUT.min(Duration::from_millis(5)),
+            std::future::pending(),
+        )
+        .await;
+
+        assert!(!completed);
     }
 
     #[test]
