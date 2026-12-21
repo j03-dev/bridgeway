@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -66,6 +66,10 @@ enum UcCommand {
         session_id: String,
         reply: oneshot::Sender<bool>,
     },
+    SetEnabled {
+        enabled: bool,
+        reply: oneshot::Sender<bool>,
+    },
     HandoffTimeout {
         session_id: String,
         phase: HandoffTimeoutPhase,
@@ -83,7 +87,10 @@ enum UcCommand {
     SourceDisconnected {
         generation: u64,
     },
-    InjectorStarted(Result<RemoteInputSession, MediaError>),
+    InjectorStarted {
+        generation: u64,
+        result: Result<RemoteInputSession, MediaError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -220,6 +227,23 @@ async fn answer_handoff_bounded(
     .map_err(|err| err.to_string())
 }
 
+fn is_invalid_remote_session_error(error: &MediaError) -> bool {
+    error
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("invalid session")
+}
+
+fn assigned_peer_disconnected(
+    assignments: &HashMap<String, String>,
+    previously_online: &HashSet<String>,
+    online: &HashSet<String>,
+) -> bool {
+    previously_online.iter().any(|peer_id| {
+        assignments.get(peer_id).is_some_and(|edge| edge != "none") && !online.contains(peer_id)
+    })
+}
+
 struct OutgoingSession {
     session_id: String,
     peer_id: String,
@@ -251,6 +275,7 @@ struct PendingIncoming {
 pub struct InputControlManager {
     commands: mpsc::Sender<UcCommand>,
     status: Arc<RwLock<InputControlStatus>>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl InputControlManager {
@@ -261,11 +286,13 @@ impl InputControlManager {
     ) -> Self {
         let (commands, commands_rx) = mpsc::channel(256);
         let status = Arc::new(RwLock::new(InputControlStatus::idle()));
+        let enabled = Arc::new(AtomicBool::new(false));
         let coordinator = Coordinator {
             mesh,
             edges,
             bus,
             status: status.clone(),
+            enabled: enabled.clone(),
             commands_tx: commands.clone(),
             commands_rx,
             generation: 0,
@@ -281,10 +308,14 @@ impl InputControlManager {
             pending_incoming: None,
             injector: None,
             injector_starting: false,
-            injection_error: None,
+            previously_online: HashSet::new(),
         };
         tokio::spawn(coordinator.run());
-        Self { commands, status }
+        Self {
+            commands,
+            status,
+            enabled,
+        }
     }
 
     pub async fn status(&self) -> InputControlStatus {
@@ -321,6 +352,26 @@ impl InputControlManager {
         }
         reply_rx.await.unwrap_or(false)
     }
+
+    pub async fn set_enabled(&self, enabled: bool) -> bool {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .commands
+            .send(UcCommand::SetEnabled {
+                enabled,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.await.unwrap_or(false)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
 }
 
 struct Coordinator {
@@ -328,6 +379,7 @@ struct Coordinator {
     edges: Arc<Mutex<HashMap<String, String>>>,
     bus: Arc<OnceLock<zbus::Connection>>,
     status: Arc<RwLock<InputControlStatus>>,
+    enabled: Arc<AtomicBool>,
     commands_tx: mpsc::Sender<UcCommand>,
     commands_rx: mpsc::Receiver<UcCommand>,
     generation: u64,
@@ -343,11 +395,12 @@ struct Coordinator {
     pending_incoming: Option<PendingIncoming>,
     injector: Option<RemoteInputSession>,
     injector_starting: bool,
-    injection_error: Option<String>,
+    previously_online: HashSet<String>,
 }
 
 impl Coordinator {
     async fn run(mut self) {
+        self.sync_status().await;
         while let Some(command) = self.commands_rx.recv().await {
             match command {
                 UcCommand::EdgesChanged { retry } => self.refresh_edges(retry).await,
@@ -355,6 +408,10 @@ impl Coordinator {
                 UcCommand::Release { session_id, reply } => {
                     let released = self.release_session(&session_id).await;
                     let _ = reply.send(released);
+                }
+                UcCommand::SetEnabled { enabled, reply } => {
+                    let enabled = self.set_enabled(enabled).await;
+                    let _ = reply.send(enabled);
                 }
                 UcCommand::HandoffTimeout { session_id, phase } => {
                     self.handle_handoff_timeout(&session_id, phase).await;
@@ -373,7 +430,9 @@ impl Coordinator {
                         self.handle_source_disconnected().await;
                     }
                 }
-                UcCommand::InjectorStarted(result) => self.handle_injector_started(result).await,
+                UcCommand::InjectorStarted { generation, result } => {
+                    self.handle_injector_started(generation, result).await
+                }
             }
         }
         if let Some(source) = self.source.take() {
@@ -428,15 +487,6 @@ impl Coordinator {
                 },
             };
         }
-        if let Some(err) = &self.injection_error {
-            return InputControlStatus {
-                state: "unavailable".to_string(),
-                peer: String::new(),
-                edge: self.configured_edges.join(","),
-                session_id: String::new(),
-                detail: format!("input injection: {err}"),
-            };
-        }
         if let Some(err) = self.source_error() {
             return InputControlStatus {
                 state: "unavailable".to_string(),
@@ -444,6 +494,13 @@ impl Coordinator {
                 edge: self.configured_edges.join(","),
                 session_id: String::new(),
                 detail: err.to_string(),
+            };
+        }
+        if !self.enabled.load(Ordering::Acquire) {
+            return InputControlStatus {
+                state: "disabled".to_string(),
+                detail: "Universal Control is disabled; enable it from GNOME Shell".to_string(),
+                ..InputControlStatus::default()
             };
         }
         if self.source_starting {
@@ -544,9 +601,23 @@ impl Coordinator {
             .filter(|peer| peer.online)
             .map(|peer| peer.device_id)
             .collect();
-        let desired = {
-            let edges = self.edges.lock().await;
-            assigned_edges_for(&edges, &online_peers)
+        let assignments = self.edges.lock().await.clone();
+        if self.enabled.load(Ordering::Acquire)
+            && assigned_peer_disconnected(&assignments, &self.previously_online, &online_peers)
+        {
+            self.previously_online = online_peers;
+            self.disable_universal_control(Some(
+                "an assigned peer disconnected; enable Universal Control again from GNOME Shell"
+                    .to_string(),
+            ))
+            .await;
+            return;
+        }
+        self.previously_online = online_peers.clone();
+        let desired = if self.enabled.load(Ordering::Acquire) {
+            assigned_edges_for(&assignments, &online_peers)
+        } else {
+            Vec::new()
         };
         let needs_reconfigure = desired != self.configured_edges
             || (retry_unavailable && self.source_error().is_some());
@@ -611,6 +682,88 @@ impl Coordinator {
         });
     }
 
+    async fn set_enabled(&mut self, enabled: bool) -> bool {
+        if enabled {
+            if !self.enabled.swap(true, Ordering::AcqRel) {
+                self.source_unavailable = None;
+                self.source_release_error = None;
+                tracing::info!("Universal Control: enabled from GNOME Shell");
+                self.refresh_edges(true).await;
+                self.sync_status().await;
+            }
+        } else if self.enabled.load(Ordering::Acquire)
+            || self.source.is_some()
+            || self.outgoing.is_some()
+            || self.incoming.is_some()
+            || self.pending_incoming.is_some()
+        {
+            self.disable_universal_control(None).await;
+            tracing::info!("Universal Control: disabled from GNOME Shell");
+        }
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    async fn disable_universal_control(&mut self, reason: Option<String>) {
+        self.enabled.store(false, Ordering::Release);
+        self.generation = self.generation.wrapping_add(1);
+        self.source_starting = false;
+        self.injector_starting = false;
+        self.configured_edges.clear();
+        self.source_keys_pressed.clear();
+
+        let mut cleanup_error = None;
+        if let Some(outgoing) = self.outgoing.take()
+            && !self.cleanup_outgoing(outgoing).await
+        {
+            cleanup_error = Some("local input capture release failed".to_string());
+        }
+        if let Some(pending) = self.pending_incoming.take()
+            && let Err(err) =
+                answer_handoff_bounded(&self.mesh, &pending.from_device, &pending.session_id, false)
+                    .await
+        {
+            tracing::warn!(
+                "Universal Control: failed to reject pending handoff {} from {} while disabling: {err}",
+                pending.session_id,
+                pending.from_device
+            );
+        }
+        if let Some(incoming) = self.incoming.take() {
+            let peer_id = incoming.peer_id.clone();
+            let session_id = incoming.session_id.clone();
+            self.release_pressed_input(incoming).await;
+            send_input_release_bounded(&self.mesh, &peer_id, &session_id).await;
+        }
+        if let Some(source) = self.source.take()
+            && let Err(err) = source.stop().await
+        {
+            tracing::warn!("Universal Control: capture shutdown while disabling failed: {err}");
+            cleanup_error = Some(format!("capture shutdown failed: {err}"));
+        }
+        if let Some(injector) = self.injector.take() {
+            tokio::spawn(async move {
+                match tokio::time::timeout(SOURCE_STOP_TIMEOUT, injector.stop()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => tracing::debug!(
+                        "Universal Control: RemoteDesktop shutdown while disabling failed: {err}"
+                    ),
+                    Err(_) => tracing::warn!(
+                        "Universal Control: RemoteDesktop shutdown while disabling timed out"
+                    ),
+                }
+            });
+        }
+        self.source_release_error = None;
+        if let Some(reason) = reason {
+            self.source_unavailable = Some(reason);
+        } else if let Some(error) = cleanup_error {
+            self.source_unavailable = Some(error);
+        } else {
+            self.source_unavailable = None;
+        }
+        self.sync_status().await;
+    }
+
     async fn handle_source_started(
         &mut self,
         generation: u64,
@@ -639,8 +792,7 @@ impl Coordinator {
                 tracing::warn!(
                     "Universal Control input capture unavailable on edges {edges:?}: {err}"
                 );
-                self.source = None;
-                self.source_unavailable = Some(err.to_string());
+                self.disable_universal_control(Some(err.to_string())).await;
             }
         }
         self.sync_status().await;
@@ -875,33 +1027,17 @@ impl Coordinator {
     }
 
     async fn handle_source_disconnected(&mut self) {
-        let mut local_released = true;
-        if let Some(outgoing) = self.outgoing.take() {
-            local_released = self.cleanup_outgoing(outgoing).await;
-        }
         self.source = None;
-        self.source_starting = false;
-        if local_released {
-            self.source_unavailable = Some("input capture disconnected".to_string());
-        }
-        self.generation = self.generation.wrapping_add(1);
-        self.sync_status().await;
+        self.disable_universal_control(Some("input capture disconnected".to_string()))
+            .await;
     }
 
     async fn handle_source_disabled(&mut self) {
-        let mut local_released = true;
-        if let Some(outgoing) = self.outgoing.take() {
-            local_released = self.cleanup_outgoing(outgoing).await;
-        }
-        self.source_starting = false;
-        self.source_unavailable = Some(if local_released {
-            "InputCapture capture is suspended by the portal; reassign an edge to restart it"
-                .to_string()
-        } else {
-            "InputCapture capture is suspended and local release failed".to_string()
-        });
-        self.generation = self.generation.wrapping_add(1);
-        self.sync_status().await;
+        self.disable_universal_control(Some(
+            "InputCapture was suspended by GNOME; enable Universal Control again from GNOME Shell"
+                .to_string(),
+        ))
+        .await;
     }
 
     async fn release_source(
@@ -949,6 +1085,24 @@ impl Coordinator {
     }
 
     async fn handle_incoming_handoff(&mut self, handoff: IncomingInputHandoff) {
+        if !self.enabled.load(Ordering::Acquire) {
+            tracing::info!(
+                "Universal Control: rejecting handoff {} from {} because it is disabled",
+                handoff.session_id,
+                handoff.from_device
+            );
+            if let Err(err) =
+                answer_handoff_bounded(&self.mesh, &handoff.from_device, &handoff.session_id, false)
+                    .await
+            {
+                tracing::warn!(
+                    "Universal Control: failed to reject handoff {} from {}: {err}",
+                    handoff.session_id,
+                    handoff.from_device
+                );
+            }
+            return;
+        }
         let busy = self.incoming.is_some()
             || self.pending_incoming.is_some()
             || self.injector_starting
@@ -988,13 +1142,26 @@ impl Coordinator {
             session_id: handoff.session_id,
             edge: handoff.edge,
         });
+        self.request_injector_start();
+        self.sync_status().await;
+    }
+
+    fn request_injector_start(&mut self) {
         self.injector_starting = true;
+        let generation = self.generation;
         let commands_tx = self.commands_tx.clone();
         tokio::spawn(async move {
             let result = RemoteInputSession::start_injector().await;
-            let _ = commands_tx.send(UcCommand::InjectorStarted(result)).await;
+            let _ = commands_tx
+                .send(UcCommand::InjectorStarted { generation, result })
+                .await;
         });
-        self.sync_status().await;
+    }
+
+    fn discard_invalid_injector(&mut self) {
+        if let Some(injector) = self.injector.take() {
+            self.discard_injector(injector);
+        }
     }
 
     async fn accept_incoming(&mut self, peer_id: &str, session_id: &str, edge: &str) {
@@ -1019,12 +1186,21 @@ impl Coordinator {
         }
     }
 
-    async fn handle_injector_started(&mut self, result: Result<RemoteInputSession, MediaError>) {
+    async fn handle_injector_started(
+        &mut self,
+        generation: u64,
+        result: Result<RemoteInputSession, MediaError>,
+    ) {
+        if generation != self.generation || !self.enabled.load(Ordering::Acquire) {
+            if let Ok(injector) = result {
+                self.discard_injector(injector);
+            }
+            return;
+        }
         self.injector_starting = false;
         match result {
             Ok(injector) => {
                 self.injector = Some(injector);
-                self.injection_error = None;
                 if let Some(pending) = self.pending_incoming.take() {
                     self.accept_incoming(&pending.from_device, &pending.session_id, &pending.edge)
                         .await;
@@ -1032,7 +1208,6 @@ impl Coordinator {
             }
             Err(err) => {
                 tracing::warn!("Universal Control: input injection unavailable: {err}");
-                self.injection_error = Some(err.to_string());
                 if let Some(pending) = self.pending_incoming.take() {
                     if let Err(err) = answer_handoff_bounded(
                         &self.mesh,
@@ -1049,9 +1224,27 @@ impl Coordinator {
                         );
                     }
                 }
+                self.disable_universal_control(Some(format!(
+                    "RemoteDesktop input unavailable: {err}"
+                )))
+                .await;
             }
         }
         self.sync_status().await;
+    }
+
+    fn discard_injector(&self, injector: RemoteInputSession) {
+        tokio::spawn(async move {
+            match tokio::time::timeout(SOURCE_STOP_TIMEOUT, injector.stop()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!("Universal Control: closing stale RemoteDesktop session: {err}")
+                }
+                Err(_) => tracing::warn!(
+                    "Universal Control: closing stale RemoteDesktop session timed out"
+                ),
+            }
+        });
     }
 
     async fn handle_handoff_timeout(&mut self, session_id: &str, phase: HandoffTimeoutPhase) {
@@ -1209,11 +1402,20 @@ impl Coordinator {
             }
         };
         if let Err(err) = result {
+            let session_invalid = is_invalid_remote_session_error(&err);
             tracing::warn!(
                 "Universal Control: input injection failed for session {} from {}: {err}",
                 relay.session_id,
                 relay.from_device
             );
+            if session_invalid {
+                self.discard_invalid_injector();
+                self.disable_universal_control(Some(
+                    "GNOME invalidated RemoteDesktop; click the GNOME Shell button to enable Universal Control again".to_string(),
+                ))
+                .await;
+                return;
+            }
             if let Some(incoming) = self.incoming.take() {
                 self.release_pressed_input(incoming).await;
             }
@@ -1470,18 +1672,53 @@ fn release_cursor_position(
 #[cfg(test)]
 mod tests {
     use super::{
-        HandoffTimeoutPhase, OutgoingSession, SourceCommand, SourceForwardAction, UcCommand,
-        assigned_edges_for, capture_input_to_relay, cleanup_disconnected_outgoing,
-        handoff_timeout_expired, is_local_release_shortcut, is_return_edge,
-        next_source_forward_action, release_cursor_position,
+        HandoffTimeoutPhase, LOCAL_RELEASE_TIMEOUT, OutgoingSession, SOURCE_STOP_TIMEOUT,
+        SourceCommand, SourceForwardAction, SourceHandle, UcCommand, assigned_edges_for,
+        assigned_peer_disconnected, capture_input_to_relay, cleanup_disconnected_outgoing,
+        handoff_timeout_expired, is_invalid_remote_session_error, is_local_release_shortcut,
+        is_return_edge, next_source_forward_action, release_cursor_position,
     };
-    use bridgeway_media::{CaptureInput, CaptureSignal};
+    use bridgeway_media::{CaptureInput, CaptureSignal, MediaError};
     use bridgeway_net::InputRelayEvent;
     use bridgeway_proto::PointerAxis;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::timeout;
+
+    #[test]
+    fn recognizes_revoked_remote_desktop_sessions_for_recovery() {
+        assert!(is_invalid_remote_session_error(
+            &MediaError::InputUnavailable(
+                "Portal request failed: org.freedesktop.DBus.Error.AccessDenied: Invalid session"
+                    .to_string()
+            )
+        ));
+        assert!(!is_invalid_remote_session_error(
+            &MediaError::InputUnavailable("invalid pointer button code".to_string())
+        ));
+    }
+
+    #[test]
+    fn assigned_peer_disconnect_requires_explicit_reactivation() {
+        let assignments = HashMap::from([
+            ("assigned".to_string(), "right".to_string()),
+            ("unassigned".to_string(), "none".to_string()),
+        ]);
+        let previously_online = HashSet::from(["assigned".to_string(), "unassigned".to_string()]);
+        let online = HashSet::from(["unassigned".to_string()]);
+
+        assert!(assigned_peer_disconnected(
+            &assignments,
+            &previously_online,
+            &online
+        ));
+        assert!(!assigned_peer_disconnected(
+            &assignments,
+            &HashSet::from(["unassigned".to_string()]),
+            &HashSet::new()
+        ));
+    }
 
     #[test]
     fn maps_capture_input_to_relay_events() {
@@ -1787,8 +2024,90 @@ mod tests {
         assert_eq!(remote_rx.recv().await, Some("attempted"));
     }
 
+    #[tokio::test]
+    async fn source_release_forwards_capture_coordinates_and_propagates_worker_error() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let source = SourceHandle { commands };
+        let portal_error = "portal refused to release activation";
+        let worker = async {
+            let Some(SourceCommand::Release {
+                activation_id,
+                cursor_position,
+                reply,
+            }) = timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+            else {
+                panic!("expected a release command");
+            };
+            assert_eq!(activation_id, Some(42));
+            assert_eq!(cursor_position, Some((99.0, 50.0)));
+            reply
+                .send(Err(MediaError::InputUnavailable(portal_error.to_string())))
+                .unwrap();
+        };
+
+        let (result, ()) = tokio::join!(source.release(Some(42), Some((99.0, 50.0))), worker);
+        assert!(
+            matches!(result, Err(MediaError::InputUnavailable(detail)) if detail == portal_error)
+        );
+    }
+
+    #[tokio::test]
+    async fn source_release_times_out_when_the_worker_queue_is_full() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let (reply, _stop_ack) = oneshot::channel();
+        assert!(commands.try_send(SourceCommand::Stop { reply }).is_ok());
+        let source = SourceHandle { commands };
+
+        let result = timeout(
+            LOCAL_RELEASE_TIMEOUT + Duration::from_secs(1),
+            source.release(None, None),
+        )
+        .await
+        .expect("release waited indefinitely for room in the command queue");
+        assert!(
+            matches!(result, Err(MediaError::InputUnavailable(detail)) if detail.contains("release did not complete"))
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SourceCommand::Stop { .. })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn source_stop_times_out_when_the_worker_keeps_the_acknowledgment() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let source = SourceHandle { commands };
+        let stop = timeout(SOURCE_STOP_TIMEOUT + Duration::from_secs(1), source.stop());
+        let receive_stop = timeout(Duration::from_secs(1), receiver.recv());
+        tokio::pin!(stop, receive_stop);
+        // Keep the reply sender alive so this exercises the timeout rather
+        // than the handler for a dropped reply channel.
+        let reply = tokio::select! {
+            _ = &mut stop => panic!("stop completed before the worker received it"),
+            command = &mut receive_stop => match command.unwrap() {
+                Some(SourceCommand::Stop { reply }) => reply,
+                _ => panic!("expected a stop command"),
+            },
+        };
+
+        let result = stop.await.expect("stop waited indefinitely for the worker");
+        assert!(
+            matches!(result, Err(MediaError::InputUnavailable(detail)) if detail.contains("shutdown did not complete"))
+        );
+        assert!(
+            reply.send(()).is_err(),
+            "timed-out stop must discard its reply receiver"
+        );
+    }
+
     #[test]
-    fn reconnecting_peer_rearms_its_persisted_capture_edge() {
+    fn persisted_capture_edge_is_available_after_explicit_reactivation() {
         let saved_edges = HashMap::from([("peer".to_string(), "right".to_string())]);
         assert!(assigned_edges_for(&saved_edges, &HashSet::new()).is_empty());
         assert_eq!(

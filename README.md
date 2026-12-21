@@ -29,10 +29,11 @@ Screen/second-screen casting is not part of this milestone. See
 | Rotating HMAC beacon advertised over mDNS | ✅ Implemented |
 | QUIC/mTLS mesh with certificate fingerprint check | ✅ Implemented |
 | Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods + `SendFile` + clipboard + cast + Universal Control |
-| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send`, `clipboard`, `uc` (+ `cast`, `stop`) |
+| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send`, `clipboard`, `uc enable|disable` (+ `cast`, `stop`) |
 | Cloud sync of `trusted-devices.json` | ✅ Google Drive (when GOA grants Drive scope) / Nextcloud/ownCloud/WebDAV |
 | File/image drop over QUIC (`SendFile`, zstd/raw chunks, auto-open) | ✅ Implemented |
 | Universal Clipboard (portal lazy fetch, xclip/`wl-clipboard`/file fallback, file-list copy) | ✅ Implemented |
+| GNOME Shell Universal Control toggle | ✅ Implemented |
 | GNOME Shell Quick Settings, edge drop zones, Nautilus menu | ⏳ Phase 3 |
 | Window cast, GTK4 viewer | ✅ Implemented |
 | Universal Control / libei | ✅ MVP (relative motion, buttons, scroll, keys, reciprocal-edge return; no absolute cursor mapping) |
@@ -142,9 +143,11 @@ Screen/second-screen casting is not part of this milestone. See
 - **Universal Control**: each local edge assignment (`SetDeviceEdge` /
   `bridgewayctl uc edge`) is persisted in `edges.json`, stored in the mesh and
   propagated to the peer as `EdgeAssignment` (replayed on reconnect). The
-  daemon creates InputCapture portal barriers only for edges assigned to
-  online peers (one barrier per screen region and edge). When the pointer
-  reaches a barrier, the capturing PC offers an `InputHandoff`; the receiving
+  user must enable Universal Control from **Bridgeway → Enable Universal
+  Control** in GNOME Shell before the daemon creates InputCapture barriers for
+  edges assigned to online peers (one barrier per screen region and edge). On
+  niri or headless sessions, the D-Bus API and CLI remain available.
+  When the pointer reaches a barrier, the capturing PC offers an `InputHandoff`; the receiving
   PC starts a RemoteDesktop injector session (the portal may prompt for
   permission on first use) and accepts only if the sender previously assigned
   that edge to it. Relative pointer motion, buttons, scroll steps and evdev
@@ -166,15 +169,21 @@ Screen/second-screen casting is not part of this milestone. See
   mapped between displays, so the source cursor returns to where it entered
   the handoff. `GetInputControlStatus`
   and `InputControlChanged` expose state
-  (`idle | starting | waiting | active | incoming | unavailable`), peer, edge,
-  session and detail. Absolute cursor mapping and GNOME Shell edge/status UI
-  are still follow-ups; live two-PC portal behavior remains to be validated.
+  (`disabled | idle | starting | waiting | active | incoming | unavailable`),
+  peer, edge, session and detail. If an assigned peer disconnects or GNOME
+  invalidates RemoteDesktop (for example, through its orange privacy
+  indicator), Bridgeway releases the handoff and disables Universal Control.
+  Click **Enable Universal Control** again after the peer returns or the portal
+  sharing is stopped; it does not silently re-arm or request a new portal
+  session in the background. Absolute cursor mapping, edge/status UI and live
+  two-PC portal validation remain follow-ups.
   QUIC connections are retried automatically by the deterministic dialer with
   bounded backoff while a peer remains discovered; mDNS removal stops retries,
   and rediscovery starts them again. Edge assignments stay persisted while a
-  peer is offline, and its capture barrier is restored when it comes back. If
-  an outgoing handoff loses its peer, Bridgeway releases local capture before
-  best-effort network cleanup; portal release and shutdown waits are bounded.
+  peer is offline, but its capture barrier stays off until Universal Control
+  is explicitly enabled again. If an outgoing handoff loses its peer, Bridgeway
+  releases local capture before best-effort network cleanup; portal release and
+  shutdown waits are bounded.
   An unresponsive GNOME portal can still prevent recovery and is reported as
   `unavailable` rather than treated as a successful release.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
@@ -307,8 +316,10 @@ In another terminal:
 # Send a file; --show requests auto-open on the receiver
 ./target/release/bridgewayctl send --to "<device_id or hostname>" ./screenshot.png
 ./target/release/bridgewayctl send --show --to "<device_id or hostname>" ./video.mp4
-# Universal Control: configure reciprocal edges on both PCs for two-way control
+# Universal Control: configure reciprocal edges and enable it in the GNOME Shell menu
 ./target/release/bridgewayctl uc status
+./target/release/bridgewayctl uc enable
+./target/release/bridgewayctl uc disable
 # On PC A, assign its right edge to PC B
 ./target/release/bridgewayctl uc edge "<device_id or hostname>" right
 # On PC B, assign its left edge to PC A
@@ -372,7 +383,9 @@ busctl --user introspect org.bridgeway.Daemon1 /org/bridgeway/Daemon
 | `AcceptCast` | `(s)` | Accepts a pending incoming window cast |
 | `RejectCast` | `(s)` | Rejects a pending incoming window cast |
 | `StopSession` | `(s)` | Stops an active cast session |
-| `GetInputControlStatus` | `() -> (sssss)` | `(state, peer_device, edge, session_id, detail)` for Universal Control; state is `idle`, `starting`, `waiting`, `active`, `incoming` or `unavailable` |
+| `GetInputControlEnabled` | `() -> b` | Whether Universal Control was explicitly enabled on this PC |
+| `SetInputControlEnabled` | `(b) -> b` | Enable or disable Universal Control; disabling releases sessions and stops capture |
+| `GetInputControlStatus` | `() -> (sssss)` | `(state, peer_device, edge, session_id, detail)` for Universal Control; state is `disabled`, `idle`, `starting`, `waiting`, `active`, `incoming` or `unavailable` |
 | `ReleaseInputSession` | `(s) -> b` | Releases the active Universal Control session (empty `session_id` releases whichever is active); returns whether a session was released |
 
 ### Signals
@@ -473,16 +486,25 @@ dbus-run-session -- bash -lc '
 8. Universal Control: on PC A assign its right edge to PC B and on PC B
    assign its left edge to PC A:
    `bridgewayctl uc edge "<PC B>" right` on A and
-   `bridgewayctl uc edge "<PC A>" left` on B. Move the pointer into the
-   assigned edge and accept the InputCapture / RemoteDesktop portal prompts if
-   shown on first use. `bridgewayctl uc status` shows `waiting`/`active` on the
+   `bridgewayctl uc edge "<PC A>" left` on B. Then on **both PCs**, open the
+   GNOME Shell **Bridgeway** menu and click **Enable Universal Control**.
+   Move the pointer into the assigned edge and accept the InputCapture /
+   RemoteDesktop portal prompts if shown on first use.
+   `bridgewayctl uc status` shows `waiting`/`active` on the
    capturing PC and `incoming` on the receiver; `bridgewayctl uc release` ends
    the session. Compositors without the InputCapture portal report
    `unavailable`.
+   If a peer disconnects or GNOME's orange privacy indicator stops input
+   sharing, Bridgeway releases the handoff and disables Universal Control.
+   After the peer returns or sharing is stopped, click **Enable Universal
+   Control** again on the affected PC; this explicitly retries portal setup.
+   No terminal command or daemon restart should be needed. If GNOME cancels
+   the portal request, check `bridgewayctl uc status` and click the button to
+   retry.
    A discovered peer is retried automatically after a QUIC disconnect with
-   bounded backoff; persisted edges remain configured and capture barriers
-   return when that peer reconnects. If a handoff's peer disappears, Bridgeway
-   prioritizes releasing local capture before best-effort network cleanup; a
+   bounded backoff; persisted edges remain configured but capture stays off
+   until the user enables Universal Control again. If a handoff's peer
+   disappears, Bridgeway prioritizes releasing local capture before best-effort network cleanup; a
    portal that does not respond is reported as unavailable. Diagnose recovery
    with `bridgewayctl devices`, `bridgewayctl uc status`, and
    `journalctl --user -u bridgeway.service --since "10 minutes ago" --no-pager`.
@@ -515,9 +537,10 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
 6. **Phase 5** — Universal Control barriers and libei (`reis`) handoff
    (**MVP implemented**: InputCapture barriers + EIS capture, QUIC
    handoff/relay/release, RemoteDesktop injection, persistent edges, D-Bus/CLI
-   status and release, plus automatic return through a reciprocal edge when
-   configured on both PCs). Absolute cursor mapping, multi-monitor mapping and
-   GNOME Shell edge UI remain; live two-PC portal behavior is still unvalidated.
+   status and release, plus explicit GNOME Shell activation and automatic return
+   through a reciprocal edge when configured on both PCs). Absolute cursor
+   mapping, multi-monitor mapping and edge UI remain; live two-PC portal behavior
+   is still unvalidated.
 
 ## Known limitations
 
@@ -542,8 +565,9 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
   local-only trust; use a Nextcloud/WebDAV account or `BRIDGEWAY_SYNC_URL` as
   the backend instead. Offline concurrent pushes converge through merge on the
   next sync, using last-writer `last_seen` and sticky revocation tombstones.
-- The GNOME Shell extension currently provides window-cast actions only; Quick
-  Settings, edge zones and Nautilus integration are not implemented. Window
+- The GNOME Shell extension provides window-cast actions and the Universal
+  Control toggle; Quick Settings, edge zones and Nautilus integration are not
+  implemented. Window
   casts crop the monitor-sized ScreenCast canvas to the focused window's
   visible content at start (including removing client-side shadows/margins),
   so panels/docks are not included in the image and the viewer opens at the
@@ -558,9 +582,12 @@ the same `device_id` from `/etc/machine-id` and ignore each other.
   behavior is still unvalidated. It requires `org.freedesktop.portal.InputCapture` on the
   capturing PC and `org.freedesktop.portal.RemoteDesktop` on the receiver;
   missing portals yield `input control: unavailable`, and a portal permission
-  prompt can appear on first use. Edges are assigned explicitly per device and
-  barriers are active only while the assigned peer is online; there is no
-  GNOME Shell edge/status UI yet.
+  prompt can appear on first use or after you explicitly re-enable Universal
+  Control from the GNOME Shell menu. A peer disconnect or invalid portal
+  session disables capture until the user clicks the extension button again;
+  GNOME may require renewed consent. Edges are assigned explicitly per device
+  and barriers are active only while Universal Control is enabled and the
+  assigned peer is online; GNOME Shell edge visualization is not implemented.
 - The first run may wait up to a couple of seconds for GNOME Keyring service
   activation before falling back to the local `0600` file.
 - If a firewall blocks mDNS or inbound UDP on the advertised QUIC port, peers
