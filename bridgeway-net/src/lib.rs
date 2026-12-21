@@ -6,10 +6,11 @@
 //! fingerprint and TOFU-trusted on first contact.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod clipboard;
 pub mod transfer;
@@ -34,6 +35,8 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 pub const SERVICE_TYPE: &str = "_bridgeway._udp.local.";
 const ALPN: &[u8] = b"bridgeway/1";
 const SERVER_NAME: &str = "bridgeway.local";
+const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(500);
+const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
 
 /// Local peer state exposed to the daemon / CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1401,6 +1404,7 @@ fn spawn_browse_loop(
     tx: mpsc::Sender<MeshEvent>,
 ) {
     tokio::spawn(async move {
+        let mut supervisors = HashMap::<String, watch::Sender<Option<SocketAddr>>>::new();
         while let Ok(event) = browse_rx.recv_async().await {
             match event {
                 ServiceEvent::ServiceResolved(resolved) => {
@@ -1478,42 +1482,59 @@ fn spawn_browse_loop(
                     if config.identity.device_id >= device_id {
                         continue;
                     }
+                    if let Some(target_rx) =
+                        update_peer_supervisor(&mut supervisors, &device_id, addr)
                     {
-                        let mut state = state.write().await;
-                        if state.connected.contains(&device_id)
-                            || state.connecting.contains(&device_id)
-                        {
-                            continue;
-                        }
-                        state.connecting.insert(device_id.clone());
+                        let endpoint = endpoint.clone();
+                        let config = config.clone();
+                        let state = state.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            run_peer_retry_loop(
+                                device_id.clone(),
+                                target_rx,
+                                RECONNECT_INITIAL_DELAY,
+                                RECONNECT_MAX_DELAY,
+                                move |addr, dial_target_rx| {
+                                    let endpoint = endpoint.clone();
+                                    let config = config.clone();
+                                    let state = state.clone();
+                                    let tx = tx.clone();
+                                    let device_id = device_id.clone();
+                                    async move {
+                                        if !begin_peer_dial(&state, &device_id).await {
+                                            return None;
+                                        }
+                                        tracing::debug!("dialing {device_id} at {addr}");
+                                        let outcome = dial_and_handle(
+                                            &endpoint,
+                                            addr,
+                                            device_id.clone(),
+                                            config,
+                                            state.clone(),
+                                            tx,
+                                            dial_target_rx,
+                                        )
+                                        .await
+                                        .map_err(|err| err.to_string());
+                                        state.write().await.connecting.remove(&device_id);
+                                        Some(outcome)
+                                    }
+                                },
+                            )
+                            .await;
+                        });
                     }
-                    let endpoint = endpoint.clone();
-                    let config = config.clone();
-                    let state = state.clone();
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        let outcome = dial_and_handle(
-                            &endpoint,
-                            addr,
-                            device_id.clone(),
-                            config,
-                            state.clone(),
-                            tx,
-                        )
-                        .await;
-                        if let Err(err) = outcome {
-                            tracing::debug!("dial to {device_id} failed: {err}");
-                        }
-                        state.write().await.connecting.remove(&device_id);
-                    });
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
                     let device_id = fullname.split('.').next().unwrap_or_default().to_string();
+                    cancel_peer_supervisor(&mut supervisors, &device_id);
                     let changed = {
                         let mut state = state.write().await;
+                        let connected = state.connected.contains(&device_id);
                         if let Some(peer) = state.peers.get_mut(&device_id) {
                             peer.nearby = false;
-                            peer.online = false;
+                            peer.online = connected;
                             true
                         } else {
                             false
@@ -1529,6 +1550,127 @@ fn spawn_browse_loop(
     });
 }
 
+fn update_peer_supervisor(
+    supervisors: &mut HashMap<String, watch::Sender<Option<SocketAddr>>>,
+    device_id: &str,
+    addr: SocketAddr,
+) -> Option<watch::Receiver<Option<SocketAddr>>> {
+    if let Some(target) = supervisors.get(device_id) {
+        if *target.borrow() != Some(addr) {
+            target.send_replace(Some(addr));
+        }
+        return None;
+    }
+
+    let (target_tx, target_rx) = watch::channel(Some(addr));
+    supervisors.insert(device_id.to_string(), target_tx);
+    Some(target_rx)
+}
+
+fn cancel_peer_supervisor(
+    supervisors: &mut HashMap<String, watch::Sender<Option<SocketAddr>>>,
+    device_id: &str,
+) {
+    if let Some(target) = supervisors.remove(device_id) {
+        target.send_replace(None);
+    }
+}
+
+async fn begin_peer_dial(state: &Arc<RwLock<MeshState>>, device_id: &str) -> bool {
+    let mut state = state.write().await;
+    if state.connected.contains(device_id) || state.connecting.contains(device_id) {
+        return false;
+    }
+    state.connecting.insert(device_id.to_string());
+    true
+}
+
+async fn run_peer_retry_loop<F, Fut>(
+    device_id: String,
+    mut target_rx: watch::Receiver<Option<SocketAddr>>,
+    base_delay: Duration,
+    max_delay: Duration,
+    mut dial: F,
+) where
+    F: FnMut(SocketAddr, watch::Receiver<Option<SocketAddr>>) -> Fut,
+    Fut: Future<Output = Option<Result<(), String>>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        let Some(addr) = *target_rx.borrow_and_update() else {
+            return;
+        };
+
+        match dial(addr, target_rx.clone()).await {
+            Some(Ok(())) => {
+                tracing::debug!("connection to {device_id} ended; scheduling reconnect");
+            }
+            Some(Err(err)) => {
+                tracing::warn!("connection to {device_id} at {addr} failed: {err}");
+            }
+            None => {
+                tracing::debug!("skipping dial to {device_id}; a connection is already active");
+            }
+        }
+
+        match *target_rx.borrow_and_update() {
+            None => return,
+            Some(current) if current != addr => {
+                attempt = 0;
+                continue;
+            }
+            Some(_) => {}
+        }
+
+        let entropy = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let delay = reconnect_delay(attempt, entropy, base_delay, max_delay);
+        attempt = attempt.saturating_add(1);
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                changed = target_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    match *target_rx.borrow_and_update() {
+                        None => return,
+                        Some(current) if current != addr => {
+                            attempt = 0;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reconnect_delay(
+    attempt: u32,
+    entropy: u64,
+    base_delay: Duration,
+    max_delay: Duration,
+) -> Duration {
+    let multiplier = 1u32.checked_shl(attempt.min(31)).unwrap_or(u32::MAX);
+    let ceiling = base_delay
+        .checked_mul(multiplier)
+        .unwrap_or(max_delay)
+        .min(max_delay);
+    let ceiling_ms = ceiling.as_millis().min(u128::from(u64::MAX)) as u64;
+    let jitter_ms = ceiling_ms / 5;
+    let jitter_span = jitter_ms.saturating_mul(2).saturating_add(1);
+    let jitter = i128::from(entropy % jitter_span) - i128::from(jitter_ms);
+    let max_ms = max_delay.as_millis().min(u128::from(u64::MAX)) as i128;
+    let delay_ms = (i128::from(ceiling_ms) + jitter).clamp(1, max_ms.max(1));
+    Duration::from_millis(delay_ms as u64)
+}
+
 async fn dial_and_handle(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
@@ -1536,14 +1678,44 @@ async fn dial_and_handle(
     config: MeshConfig,
     state: Arc<RwLock<MeshState>>,
     tx: mpsc::Sender<MeshEvent>,
+    mut target_rx: watch::Receiver<Option<SocketAddr>>,
 ) -> Result<(), NetError> {
     tracing::debug!("dialing {expected_device_id} at {addr}");
     let connecting = endpoint
         .connect(addr, SERVER_NAME)
         .map_err(|e| NetError::Connect(e.to_string()))?;
-    let conn = connecting.await?;
+    let Some(conn) = connect_or_target_change(connecting, &mut target_rx, addr).await? else {
+        tracing::debug!("cancelled stale dial to {expected_device_id} at {addr}");
+        return Ok(());
+    };
     tracing::debug!("connected to {expected_device_id} at {addr}");
     handle_connection(conn, Some(expected_device_id), true, config, state, tx).await
+}
+
+async fn connect_or_target_change<T, E, F>(
+    connecting: F,
+    target_rx: &mut watch::Receiver<Option<SocketAddr>>,
+    addr: SocketAddr,
+) -> Result<Option<T>, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    tokio::pin!(connecting);
+    tokio::select! {
+        result = &mut connecting => result.map(Some),
+        _ = wait_for_peer_target_change(target_rx, addr) => Ok(None),
+    }
+}
+
+async fn wait_for_peer_target_change(
+    target_rx: &mut watch::Receiver<Option<SocketAddr>>,
+    addr: SocketAddr,
+) {
+    loop {
+        if *target_rx.borrow_and_update() != Some(addr) || target_rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn handle_connection(
@@ -3009,5 +3181,227 @@ mod cast_tests {
                 .map(|session| session.connection_id),
             Some(2)
         );
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::{
+        MeshState, begin_peer_dial, cancel_peer_supervisor, connect_or_target_change,
+        reconnect_delay, run_peer_retry_loop, update_peer_supervisor,
+    };
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::{RwLock, mpsc, oneshot};
+    use tokio::time::timeout;
+
+    fn address(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[test]
+    fn reconnect_delay_grows_with_jitter_and_stays_bounded() {
+        let base = Duration::from_millis(10);
+        let max = Duration::from_millis(40);
+        let first_low = reconnect_delay(0, 0, base, max);
+        let first_high = reconnect_delay(0, u64::MAX, base, max);
+        let second_low = reconnect_delay(1, 0, base, max);
+        let second_high = reconnect_delay(1, u64::MAX, base, max);
+        let capped = reconnect_delay(20, u64::MAX, base, max);
+
+        assert!(first_low >= Duration::from_millis(8));
+        assert!(first_high <= Duration::from_millis(12));
+        assert!(second_low > first_high);
+        assert!(second_high <= Duration::from_millis(24));
+        assert!(capped <= max);
+        assert!(capped >= Duration::from_millis(32));
+    }
+
+    #[tokio::test]
+    async fn discovery_refreshes_cancels_and_recreates_the_peer_target() {
+        let mut supervisors = HashMap::new();
+        let mut target_rx = update_peer_supervisor(&mut supervisors, "peer", address(1001))
+            .expect("first discovery should create a supervisor");
+
+        assert!(update_peer_supervisor(&mut supervisors, "peer", address(1001)).is_none());
+        assert!(update_peer_supervisor(&mut supervisors, "peer", address(1002)).is_none());
+        assert_eq!(*target_rx.borrow_and_update(), Some(address(1002)));
+
+        cancel_peer_supervisor(&mut supervisors, "peer");
+        assert_eq!(*target_rx.borrow_and_update(), None);
+
+        let rediscovered = update_peer_supervisor(&mut supervisors, "peer", address(1003))
+            .expect("rediscovery should create a fresh supervisor");
+        assert_eq!(*rediscovered.borrow(), Some(address(1003)));
+
+        let (attempt_tx, mut attempt_rx) = mpsc::channel(1);
+        let task = tokio::spawn(run_peer_retry_loop(
+            "peer".to_string(),
+            rediscovered,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            move |addr, _target_rx| {
+                let attempt_tx = attempt_tx.clone();
+                async move {
+                    let _ = attempt_tx.send(addr).await;
+                    Some(Err("connection failed".to_string()))
+                }
+            },
+        ));
+        assert_eq!(
+            timeout(Duration::from_secs(1), attempt_rx.recv())
+                .await
+                .expect("rediscovered peer was not dialed")
+                .expect("retry channel closed"),
+            address(1003)
+        );
+        cancel_peer_supervisor(&mut supervisors, "peer");
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("rediscovered supervisor did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_loop_retries_until_the_service_is_removed() {
+        let (target_tx, target_rx) = tokio::sync::watch::channel(Some(address(2001)));
+        let (attempt_tx, mut attempt_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_peer_retry_loop(
+            "peer".to_string(),
+            target_rx,
+            Duration::from_millis(2),
+            Duration::from_millis(8),
+            move |addr, _target_rx| {
+                let attempt_tx = attempt_tx.clone();
+                async move {
+                    let _ = attempt_tx.send(addr).await;
+                    Some(Err("connection refused".to_string()))
+                }
+            },
+        ));
+
+        for _ in 0..3 {
+            assert_eq!(
+                timeout(Duration::from_secs(1), attempt_rx.recv())
+                    .await
+                    .expect("retry did not run")
+                    .expect("retry channel closed"),
+                address(2001)
+            );
+        }
+        target_tx.send_replace(None);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("removed peer supervisor did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn address_change_or_removal_cancels_pending_connection_establishment() {
+        for updated_target in [Some(address(4002)), None] {
+            let original_target = address(4001);
+            let (target_tx, mut target_rx) = tokio::sync::watch::channel(Some(original_target));
+            let connecting = std::future::pending::<Result<(), ()>>();
+            let attempt = connect_or_target_change(connecting, &mut target_rx, original_target);
+            tokio::pin!(attempt);
+            target_tx.send_replace(updated_target);
+
+            assert_eq!(
+                timeout(Duration::from_millis(100), attempt)
+                    .await
+                    .expect("stale connection attempt was not canceled")
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn service_removal_interrupts_a_pending_backoff() {
+        let (target_tx, target_rx) = tokio::sync::watch::channel(Some(address(2501)));
+        let (attempt_tx, mut attempt_rx) = mpsc::channel(1);
+        let task = tokio::spawn(run_peer_retry_loop(
+            "peer".to_string(),
+            target_rx,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            move |addr, _target_rx| {
+                let attempt_tx = attempt_tx.clone();
+                async move {
+                    let _ = attempt_tx.send(addr).await;
+                    Some(Err("connection refused".to_string()))
+                }
+            },
+        ));
+
+        assert_eq!(attempt_rx.recv().await, Some(address(2501)));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        target_tx.send_replace(None);
+        timeout(Duration::from_millis(250), task)
+            .await
+            .expect("removal did not interrupt the retry backoff")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn address_change_during_a_dial_uses_the_new_target_immediately() {
+        let old_address = address(3001);
+        let new_address = address(3002);
+        let (target_tx, target_rx) = tokio::sync::watch::channel(Some(old_address));
+        let (attempt_tx, mut attempt_rx) = mpsc::channel(4);
+        let (finish_first_tx, finish_first_rx) = oneshot::channel();
+        let finish_first_rx = Arc::new(Mutex::new(Some(finish_first_rx)));
+        let task = tokio::spawn(run_peer_retry_loop(
+            "peer".to_string(),
+            target_rx,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            move |addr, _target_rx| {
+                let attempt_tx = attempt_tx.clone();
+                let finish_first_rx = finish_first_rx.clone();
+                async move {
+                    let _ = attempt_tx.send(addr).await;
+                    if addr == old_address {
+                        let wait = finish_first_rx.lock().unwrap().take();
+                        if let Some(wait) = wait {
+                            let _ = wait.await;
+                        }
+                    }
+                    Some(Err("connection failed".to_string()))
+                }
+            },
+        ));
+
+        assert_eq!(attempt_rx.recv().await, Some(old_address));
+        target_tx.send_replace(Some(new_address));
+        finish_first_tx.send(()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), attempt_rx.recv())
+                .await
+                .expect("updated target was not retried")
+                .expect("retry channel closed"),
+            new_address
+        );
+        target_tx.send_replace(None);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("removed peer supervisor did not stop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dial_guard_prevents_duplicate_or_connected_peer_dials() {
+        let state = Arc::new(RwLock::new(MeshState::default()));
+        assert!(begin_peer_dial(&state, "peer").await);
+        assert!(!begin_peer_dial(&state, "peer").await);
+
+        {
+            let mut state = state.write().await;
+            state.connecting.remove("peer");
+            state.connected.insert("peer".to_string());
+        }
+        assert!(!begin_peer_dial(&state, "peer").await);
     }
 }

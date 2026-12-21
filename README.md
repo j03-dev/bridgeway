@@ -169,6 +169,14 @@ Screen/second-screen casting is not part of this milestone. See
   (`idle | starting | waiting | active | incoming | unavailable`), peer, edge,
   session and detail. Absolute cursor mapping and GNOME Shell edge/status UI
   are still follow-ups; live two-PC portal behavior remains to be validated.
+  QUIC connections are retried automatically by the deterministic dialer with
+  bounded backoff while a peer remains discovered; mDNS removal stops retries,
+  and rediscovery starts them again. Edge assignments stay persisted while a
+  peer is offline, and its capture barrier is restored when it comes back. If
+  an outgoing handoff loses its peer, Bridgeway releases local capture before
+  best-effort network cleanup; portal release and shutdown waits are bounded.
+  An unresponsive GNOME portal can still prevent recovery and is reported as
+  `unavailable` rather than treated as a successful release.
 - **Wire protocol**: length-prefixed `postcard`-serialized frames on a single
   bidirectional control stream (`bridgeway-proto`); unidirectional data
   streams start with a tagged `DataStreamHeader` (`File(FileStreamHeader)` or
@@ -306,6 +314,10 @@ In another terminal:
 # On PC B, assign its left edge to PC A
 ./target/release/bridgewayctl uc edge "<device_id or hostname>" left
 ./target/release/bridgewayctl uc release
+./target/release/bridgewayctl devices
+./target/release/bridgewayctl uc status
+# Follow daemon diagnostics if a peer or capture barrier does not recover
+journalctl --user -u bridgeway.service -f
 ```
 
 Example `status` output once two PCs are connected:
@@ -467,6 +479,13 @@ dbus-run-session -- bash -lc '
    capturing PC and `incoming` on the receiver; `bridgewayctl uc release` ends
    the session. Compositors without the InputCapture portal report
    `unavailable`.
+   A discovered peer is retried automatically after a QUIC disconnect with
+   bounded backoff; persisted edges remain configured and capture barriers
+   return when that peer reconnects. If a handoff's peer disappears, Bridgeway
+   prioritizes releasing local capture before best-effort network cleanup; a
+   portal that does not respond is reported as unavailable. Diagnose recovery
+   with `bridgewayctl devices`, `bridgewayctl uc status`, and
+   `journalctl --user -u bridgeway.service --since "10 minutes ago" --no-pager`.
 9. `bridgewayctl revoke <device_id>` removes local trust and triggers a cloud
    sync when a backend is available, so other PCs receive the revocation
    tombstone on their next sync. Without cloud sync, revocation stays local.
