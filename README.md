@@ -29,7 +29,7 @@ Screen/second-screen casting is not part of this milestone. See
 | Rotating HMAC beacon advertised over mDNS | ✅ Implemented |
 | QUIC/mTLS mesh with certificate fingerprint check | ✅ Implemented |
 | Local D-Bus API (`org.bridgeway.Daemon1`) | ✅ Phase 1 methods + `SendFile` + clipboard + cast + Universal Control |
-| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send`, `clipboard`, `uc enable|disable` (+ `cast`, `stop`) |
+| `bridgewayctl` CLI | ✅ `status`, `devices`, `revoke`, `sync`, `send`, `clipboard`, `uc enable` / `uc disable` (+ `cast`, `stop`) |
 | Cloud sync of `trusted-devices.json` | ✅ Google Drive (when GOA grants Drive scope) / Nextcloud/ownCloud/WebDAV |
 | File/image drop over QUIC (`SendFile`, zstd/raw chunks, auto-open) | ✅ Implemented |
 | Universal Clipboard (portal lazy fetch, xclip/`wl-clipboard`/file fallback, file-list copy) | ✅ Implemented |

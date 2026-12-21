@@ -88,7 +88,7 @@ enum UcCommand {
         generation: u64,
     },
     InjectorStarted {
-        generation: u64,
+        request: u64,
         result: Result<RemoteInputSession, MediaError>,
     },
 }
@@ -296,6 +296,7 @@ impl InputControlManager {
             commands_tx: commands.clone(),
             commands_rx,
             generation: 0,
+            injector_request: 0,
             source: None,
             configured_edges: Vec::new(),
             source_starting: false,
@@ -383,6 +384,10 @@ struct Coordinator {
     commands_tx: mpsc::Sender<UcCommand>,
     commands_rx: mpsc::Receiver<UcCommand>,
     generation: u64,
+    /// Identifies the in-flight injector start. Unlike `generation`, it is not
+    /// bumped when capture edges are reconfigured, so a peer reconnect during an
+    /// injector start does not orphan the result and leave `injector_starting` set.
+    injector_request: u64,
     source: Option<SourceHandle>,
     configured_edges: Vec<String>,
     source_starting: bool,
@@ -430,8 +435,8 @@ impl Coordinator {
                         self.handle_source_disconnected().await;
                     }
                 }
-                UcCommand::InjectorStarted { generation, result } => {
-                    self.handle_injector_started(generation, result).await
+                UcCommand::InjectorStarted { request, result } => {
+                    self.handle_injector_started(request, result).await
                 }
             }
         }
@@ -708,6 +713,7 @@ impl Coordinator {
         self.generation = self.generation.wrapping_add(1);
         self.source_starting = false;
         self.injector_starting = false;
+        self.injector_request = self.injector_request.wrapping_add(1);
         self.configured_edges.clear();
         self.source_keys_pressed.clear();
 
@@ -1148,12 +1154,13 @@ impl Coordinator {
 
     fn request_injector_start(&mut self) {
         self.injector_starting = true;
-        let generation = self.generation;
+        self.injector_request = self.injector_request.wrapping_add(1);
+        let request = self.injector_request;
         let commands_tx = self.commands_tx.clone();
         tokio::spawn(async move {
             let result = RemoteInputSession::start_injector().await;
             let _ = commands_tx
-                .send(UcCommand::InjectorStarted { generation, result })
+                .send(UcCommand::InjectorStarted { request, result })
                 .await;
         });
     }
@@ -1188,10 +1195,12 @@ impl Coordinator {
 
     async fn handle_injector_started(
         &mut self,
-        generation: u64,
+        request: u64,
         result: Result<RemoteInputSession, MediaError>,
     ) {
-        if generation != self.generation || !self.enabled.load(Ordering::Acquire) {
+        // Only a disable (which already cleared `injector_starting` and the pending
+        // handoff) or a newer start makes this result stale.
+        if request != self.injector_request || !self.enabled.load(Ordering::Acquire) {
             if let Ok(injector) = result {
                 self.discard_injector(injector);
             }
