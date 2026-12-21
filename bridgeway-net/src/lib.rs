@@ -35,6 +35,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 pub const SERVICE_TYPE: &str = "_bridgeway._udp.local.";
 const ALPN: &[u8] = b"bridgeway/1";
 const SERVER_NAME: &str = "bridgeway.local";
+const INPUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(500);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
 
@@ -262,6 +263,7 @@ pub enum NetError {
 struct PeerConnection {
     conn: quinn::Connection,
     control_tx: mpsc::Sender<Frame>,
+    close_tx: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -334,6 +336,7 @@ struct InputSession {
     status: InputSessionStatus,
     connection_id: usize,
     control_tx: mpsc::Sender<Frame>,
+    close_tx: watch::Sender<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +367,27 @@ impl CastSession {
 
     fn cancel(&self) {
         self.cancel_tx.send_replace(true);
+    }
+}
+
+async fn enqueue_input_release(session: InputSession, session_id: &str) -> Result<(), NetError> {
+    let send = session.control_tx.send(Frame::InputRelease {
+        session_id: session_id.to_string(),
+    });
+    match tokio::time::timeout(INPUT_RELEASE_TIMEOUT, send).await {
+        Ok(Ok(())) => Ok(()),
+        result => {
+            // The writer observes this even while blocked writing another frame.
+            session.close_tx.send_replace(());
+            let reason = if result.is_err() {
+                "control queue timed out"
+            } else {
+                "control stream is closed"
+            };
+            Err(NetError::Input(format!(
+                "could not send release for {session_id}: {reason}"
+            )))
+        }
     }
 }
 
@@ -700,7 +724,7 @@ impl Mesh {
             let connection = state
                 .connections
                 .get(device_id)
-                .map(|connection| (connection.control_tx.clone(), connection.conn.stable_id()))
+                .cloned()
                 .ok_or_else(|| NetError::Input(format!("device {device_id} is not online")))?;
             if state.input_sessions.contains_key(&key) {
                 return Err(NetError::Input(format!(
@@ -716,11 +740,12 @@ impl Mesh {
                 key.clone(),
                 InputSession {
                     status: InputSessionStatus::OutgoingPending,
-                    connection_id: connection.1,
-                    control_tx: connection.0.clone(),
+                    connection_id: connection.conn.stable_id(),
+                    control_tx: connection.control_tx.clone(),
+                    close_tx: connection.close_tx,
                 },
             );
-            connection
+            (connection.control_tx, connection.conn.stable_id())
         };
         if tx
             .send(Frame::InputHandoff {
@@ -790,32 +815,18 @@ impl Mesh {
         Ok(())
     }
 
-    /// End an input session locally and notify the peer (best effort).
+    /// End input locally and notify the peer, closing the session's connection
+    /// if its control queue cannot accept the release.
     pub async fn send_input_release(
         &self,
         device_id: &str,
         session_id: &str,
     ) -> Result<(), NetError> {
         let key = (device_id.to_string(), session_id.to_string());
-        let (tx, known) = {
-            let mut state = self.state.write().await;
-            let session = state.input_sessions.remove(&key);
-            let known = session.is_some();
-            (session.map(|session| session.control_tx), known)
-        };
-        if !known {
-            return Err(NetError::Input(format!(
-                "unknown input session {session_id}"
-            )));
-        }
-        if let Some(tx) = tx {
-            let _ = tx
-                .send(Frame::InputRelease {
-                    session_id: session_id.to_string(),
-                })
-                .await;
-        }
-        Ok(())
+        let session = self.state.write().await.input_sessions.remove(&key);
+        let session = session
+            .ok_or_else(|| NetError::Input(format!("unknown input session {session_id}")))?;
+        enqueue_input_release(session, session_id).await
     }
 
     /// Relay one Universal Control input event on an active outgoing session.
@@ -1603,6 +1614,7 @@ async fn run_peer_retry_loop<F, Fut>(
 
         match dial(addr, target_rx.clone()).await {
             Some(Ok(())) => {
+                attempt = 0;
                 tracing::debug!("connection to {device_id} ended; scheduling reconnect");
             }
             Some(Err(err)) => {
@@ -1824,6 +1836,7 @@ async fn handle_connection(
     }
 
     let (control_tx, mut control_rx) = mpsc::channel::<Frame>(64);
+    let (close_tx, mut close_rx) = watch::channel(());
     {
         let mut state = state.write().await;
         state.connected.insert(device_id.clone());
@@ -1832,6 +1845,7 @@ async fn handle_connection(
             PeerConnection {
                 conn: conn.clone(),
                 control_tx: control_tx.clone(),
+                close_tx: close_tx.clone(),
             },
         );
     }
@@ -1863,14 +1877,25 @@ async fn handle_connection(
         online: true,
         nearby: true,
     };
-    write_frame(&mut send, &status).await?;
-
+    let writer_conn = conn.clone();
     let writer_handle = tokio::spawn(async move {
-        while let Some(frame) = control_rx.recv().await {
-            if let Err(err) = write_frame(&mut send, &frame).await {
-                tracing::debug!("control stream write ended: {err}");
-                break;
+        let write = async {
+            let mut next = Some(status);
+            while let Some(frame) = next {
+                if let Err(err) = write_frame(&mut send, &frame).await {
+                    tracing::debug!("control stream write ended: {err}");
+                    writer_conn.close(quinn::VarInt::from_u32(0), b"control write failed");
+                    break;
+                }
+                next = control_rx.recv().await;
             }
+        };
+        tokio::select! {
+            biased;
+            _ = close_rx.changed() => {
+                writer_conn.close(quinn::VarInt::from_u32(0), b"input release blocked");
+            }
+            _ = write => {}
         }
     });
 
@@ -2175,6 +2200,7 @@ async fn handle_connection(
                                 status: InputSessionStatus::IncomingPending,
                                 connection_id,
                                 control_tx: control_tx.clone(),
+                                close_tx: close_tx.clone(),
                             },
                         );
                         true
@@ -2976,6 +3002,7 @@ mod cast_tests {
                     status,
                     connection_id: 7,
                     control_tx: control_tx.clone(),
+                    close_tx: tokio::sync::watch::channel(()).0,
                 },
             );
         }
@@ -3148,6 +3175,37 @@ mod cast_tests {
     }
 
     #[tokio::test]
+    async fn input_release_requests_disconnect_when_the_control_queue_stays_full() {
+        use std::time::Duration;
+
+        let (control_tx, _control_rx) = tokio::sync::mpsc::channel(1);
+        let (close_tx, mut close_rx) = tokio::sync::watch::channel(());
+        control_tx
+            .try_send(Frame::InputRelease {
+                session_id: "earlier".into(),
+            })
+            .unwrap();
+        let session = InputSession {
+            status: InputSessionStatus::IncomingActive,
+            connection_id: 1,
+            control_tx,
+            close_tx,
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::enqueue_input_release(session, "blocked"),
+        )
+        .await
+        .expect("release should remain bounded");
+        assert!(result.is_err());
+        close_rx
+            .changed()
+            .await
+            .expect("connection should be told to close");
+    }
+
+    #[tokio::test]
     async fn replacing_a_peer_connection_only_cleans_its_input_sessions() {
         let (old_tx, _old_rx) = tokio::sync::mpsc::channel::<Frame>(1);
         let (new_tx, _new_rx) = tokio::sync::mpsc::channel::<Frame>(1);
@@ -3158,6 +3216,7 @@ mod cast_tests {
                     status: InputSessionStatus::IncomingActive,
                     connection_id: 1,
                     control_tx: old_tx,
+                    close_tx: tokio::sync::watch::channel(()).0,
                 },
             ),
             (
@@ -3166,6 +3225,7 @@ mod cast_tests {
                     status: InputSessionStatus::IncomingPending,
                     connection_id: 2,
                     control_tx: new_tx,
+                    close_tx: tokio::sync::watch::channel(()).0,
                 },
             ),
         ]);
@@ -3217,6 +3277,51 @@ mod reconnect_tests {
         assert!(second_high <= Duration::from_millis(24));
         assert!(capped <= max);
         assert!(capped >= Duration::from_millis(32));
+    }
+
+    #[tokio::test]
+    async fn retry_loop_returns_to_base_delay_after_a_healthy_connection() {
+        let (target_tx, target_rx) = tokio::sync::watch::channel(Some(address(2500)));
+        let (attempt_tx, mut attempt_rx) = mpsc::channel(4);
+        let mut outcomes = [
+            Err("connection refused".into()),
+            Err("connection refused".into()),
+            Ok(()),
+        ]
+        .into_iter();
+        let task = tokio::spawn(run_peer_retry_loop(
+            "peer".to_string(),
+            target_rx,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            move |addr, _target_rx| {
+                let outcome = outcomes.next();
+                attempt_tx.try_send(addr).unwrap();
+                std::future::ready(outcome)
+            },
+        ));
+
+        for _ in 0..3 {
+            assert_eq!(
+                timeout(Duration::from_secs(1), attempt_rx.recv())
+                    .await
+                    .unwrap(),
+                Some(address(2500))
+            );
+        }
+        // The base interval is at most 60 ms with jitter; the old interval
+        // after two failures would be at least 160 ms.
+        assert_eq!(
+            timeout(Duration::from_millis(125), attempt_rx.recv())
+                .await
+                .unwrap(),
+            Some(address(2500))
+        );
+        target_tx.send_replace(None);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
