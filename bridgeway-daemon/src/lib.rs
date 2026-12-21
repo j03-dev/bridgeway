@@ -26,7 +26,7 @@ const VALID_EDGES: [&str; 5] = ["left", "right", "top", "bottom", "none"];
 /// Snapshot of the Universal Control state exposed over D-Bus.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InputControlStatus {
-    /// `idle`, `starting`, `waiting`, `active`, `incoming`, `unavailable`.
+    /// `disabled`, `idle`, `starting`, `waiting`, `active`, `incoming`, `unavailable`.
     pub state: String,
     /// Peer currently controlling or being controlled.
     pub peer: String,
@@ -204,6 +204,14 @@ impl Daemon {
             status.session_id,
             status.detail,
         )
+    }
+
+    async fn get_input_control_enabled(&self) -> bool {
+        self.input_control.is_enabled()
+    }
+
+    async fn set_input_control_enabled(&self, enabled: bool) -> zbus::fdo::Result<bool> {
+        Ok(self.input_control.set_enabled(enabled).await)
     }
 
     /// Release the active Universal Control session (or a specific one).

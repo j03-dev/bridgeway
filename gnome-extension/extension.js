@@ -24,6 +24,7 @@ export default class BridgewayExtension extends Extension {
         this._pendingSignals = new Map();
         this._pendingInputStatus = new Map();
         this._pendingStarts = new Map();
+        this._ucEnabled = false;
         this._proxy = null;
         this._proxyPromise = null;
         this._signalId = 0;
@@ -33,6 +34,10 @@ export default class BridgewayExtension extends Extension {
             gicon: Gio.icon_new_for_string(`${this.path}/icons/cast-symbolic.svg`),
             style_class: 'system-status-icon',
         }));
+
+        this._ucToggle = new PopupMenu.PopupMenuItem(_('Enable Universal Control'));
+        this._ucToggle.connect('activate', () => this._toggleUniversalControl());
+        this._indicator.menu.addMenuItem(this._ucToggle);
 
         this._shareMenu = new PopupMenu.PopupSubMenuMenuItem(_('Share a Window…'));
         this._shareMenu.menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Loading devices…')));
@@ -59,10 +64,15 @@ export default class BridgewayExtension extends Extension {
 
         this._connectProxy().catch(error => {
             console.debug(`Bridgeway: D-Bus is not ready yet: ${error.message}`);
+        }).then(() => {
+            this._refreshUniversalControl();
         });
     }
 
     disable() {
+        if (this._proxy) {
+            this._call('SetInputControlEnabled', new GLib.Variant('(b)', [false])).catch(() => {});
+        }
         this._enabled = false;
         for (const [sessionId, session] of this._sessions) {
             this._restoreSource(session);
@@ -162,6 +172,40 @@ export default class BridgewayExtension extends Extension {
             for (const menu of menus)
                 menu.addMenuItem(new PopupMenu.PopupMenuItem(_('Bridgeway daemon unavailable')));
             this._notify(_('Could not list Bridgeway PCs'), error.message);
+        }
+    }
+
+    async _refreshUniversalControl() {
+        if (!this._enabled)
+            return;
+        try {
+            const reply = await this._call('GetInputControlEnabled');
+            if (!this._enabled)
+                return;
+            this._ucEnabled = reply.deep_unpack()[0];
+            this._ucToggle.label.set_text(
+                this._ucEnabled ? _('Disable Universal Control') : _('Enable Universal Control')
+            );
+        } catch (error) {
+            console.debug(`Bridgeway: could not read Universal Control state: ${error.message}`);
+        }
+    }
+
+    async _toggleUniversalControl() {
+        if (!this._enabled)
+            return;
+        const enabled = !this._ucEnabled;
+        this._ucToggle.label.set_text(_('Updating Universal Control…'));
+        try {
+            const reply = await this._call(
+                'SetInputControlEnabled',
+                new GLib.Variant('(b)', [enabled])
+            );
+            this._ucEnabled = reply.deep_unpack()[0];
+            await this._refreshUniversalControl();
+        } catch (error) {
+            this._notify(_('Could not update Universal Control'), error.message);
+            await this._refreshUniversalControl();
         }
     }
 
@@ -290,6 +334,10 @@ export default class BridgewayExtension extends Extension {
         if (name === 'DeviceStatusChanged') {
             if (this._shareMenu.menu.isOpen)
                 this._refreshPeers();
+            return;
+        }
+        if (name === 'InputControlChanged') {
+            this._refreshUniversalControl();
             return;
         }
         if (name === 'IncomingCastOffered') {

@@ -36,5 +36,13 @@ Video fills the available viewer area, including fullscreen. Keyboard and
 pointer input is relayed to the source PC. The encoded stream keeps its
 initial crop and resolution if the source window is resized during a cast.
 
+For Universal Control, assign reciprocal screen edges with `bridgewayctl uc
+edge` on both PCs, then choose **Bridgeway → Enable Universal Control** on each
+PC. The menu action changes to **Disable Universal Control** while enabled.
+If a peer disconnects or GNOME's orange privacy indicator stops input sharing,
+Bridgeway disables Universal Control; click **Enable Universal Control** again
+after the peer returns or the portal session is stopped. This avoids needing a
+terminal command or restarting the daemon.
+
 `bridgewayctl cast` and `bridgewayctl stop <session-id>` remain available as
 optional troubleshooting controls.
