@@ -1679,11 +1679,11 @@ fn release_cursor_position(
 #[cfg(test)]
 mod tests {
     use super::{
-        HandoffTimeoutPhase, OutgoingSession, SourceCommand, SourceForwardAction, UcCommand,
-        assigned_edges_for, assigned_peer_disconnected, capture_input_to_relay,
-        cleanup_disconnected_outgoing, handoff_timeout_expired, is_invalid_remote_session_error,
-        is_local_release_shortcut, is_return_edge, next_source_forward_action,
-        release_cursor_position,
+        HandoffTimeoutPhase, LOCAL_RELEASE_TIMEOUT, OutgoingSession, SOURCE_STOP_TIMEOUT,
+        SourceCommand, SourceForwardAction, SourceHandle, UcCommand, assigned_edges_for,
+        assigned_peer_disconnected, capture_input_to_relay, cleanup_disconnected_outgoing,
+        handoff_timeout_expired, is_invalid_remote_session_error, is_local_release_shortcut,
+        is_return_edge, next_source_forward_action, release_cursor_position,
     };
     use bridgeway_media::{CaptureInput, CaptureSignal, MediaError};
     use bridgeway_net::InputRelayEvent;
@@ -2068,6 +2068,88 @@ mod tests {
             .expect("blocked local release was not bounded")
         );
         assert_eq!(remote_rx.recv().await, Some("attempted"));
+    }
+
+    #[tokio::test]
+    async fn source_release_forwards_capture_coordinates_and_propagates_worker_error() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let source = SourceHandle { commands };
+        let portal_error = "portal refused to release activation";
+        let worker = async {
+            let Some(SourceCommand::Release {
+                activation_id,
+                cursor_position,
+                reply,
+            }) = timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+            else {
+                panic!("expected a release command");
+            };
+            assert_eq!(activation_id, Some(42));
+            assert_eq!(cursor_position, Some((99.0, 50.0)));
+            reply
+                .send(Err(MediaError::InputUnavailable(portal_error.to_string())))
+                .unwrap();
+        };
+
+        let (result, ()) = tokio::join!(source.release(Some(42), Some((99.0, 50.0))), worker);
+        assert!(
+            matches!(result, Err(MediaError::InputUnavailable(detail)) if detail == portal_error)
+        );
+    }
+
+    #[tokio::test]
+    async fn source_release_times_out_when_the_worker_queue_is_full() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let (reply, _stop_ack) = oneshot::channel();
+        assert!(commands.try_send(SourceCommand::Stop { reply }).is_ok());
+        let source = SourceHandle { commands };
+
+        let result = timeout(
+            LOCAL_RELEASE_TIMEOUT + Duration::from_secs(1),
+            source.release(None, None),
+        )
+        .await
+        .expect("release waited indefinitely for room in the command queue");
+        assert!(
+            matches!(result, Err(MediaError::InputUnavailable(detail)) if detail.contains("release did not complete"))
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SourceCommand::Stop { .. })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn source_stop_times_out_when_the_worker_keeps_the_acknowledgment() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let source = SourceHandle { commands };
+        let stop = timeout(SOURCE_STOP_TIMEOUT + Duration::from_secs(1), source.stop());
+        let receive_stop = timeout(Duration::from_secs(1), receiver.recv());
+        tokio::pin!(stop, receive_stop);
+        // Keep the reply sender alive so this exercises the timeout rather
+        // than the handler for a dropped reply channel.
+        let reply = tokio::select! {
+            _ = &mut stop => panic!("stop completed before the worker received it"),
+            command = &mut receive_stop => match command.unwrap() {
+                Some(SourceCommand::Stop { reply }) => reply,
+                _ => panic!("expected a stop command"),
+            },
+        };
+
+        let result = stop.await.expect("stop waited indefinitely for the worker");
+        assert!(
+            matches!(result, Err(MediaError::InputUnavailable(detail)) if detail.contains("shutdown did not complete"))
+        );
+        assert!(
+            reply.send(()).is_err(),
+            "timed-out stop must discard its reply receiver"
+        );
     }
 
     #[test]

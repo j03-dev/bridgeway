@@ -3299,6 +3299,114 @@ mod reconnect_tests {
     }
 
     #[tokio::test]
+    async fn retry_loop_dials_again_after_a_skipped_dial_and_a_closed_connection() {
+        let addr = address(2101);
+        let (target_tx, target_rx) = tokio::sync::watch::channel(Some(addr));
+        let mut attempts = 0;
+
+        timeout(
+            Duration::from_secs(1),
+            run_peer_retry_loop(
+                "peer".to_string(),
+                target_rx,
+                Duration::from_millis(2),
+                Duration::from_millis(8),
+                |target, _| {
+                    assert_eq!(target, addr);
+                    attempts += 1;
+                    std::future::ready(match attempts {
+                        1 => None,         // Another connection owns the dial guard.
+                        2 => Some(Ok(())), // The established connection ended cleanly.
+                        3 => {
+                            target_tx.send_replace(None);
+                            Some(Ok(()))
+                        }
+                        _ => panic!("dialed again after discovery was removed"),
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("retry loop did not stop after the third attempt");
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn address_change_interrupts_backoff_and_retries_the_new_target() {
+        let old = address(2201);
+        let new = address(2202);
+        let (target_tx, target_rx) = tokio::sync::watch::channel(Some(old));
+        let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_peer_retry_loop(
+            "peer".to_string(),
+            target_rx,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            move |addr, _| {
+                attempt_tx.send(addr).unwrap();
+                std::future::ready(Some(Err("connection refused".to_string())))
+            },
+        ));
+
+        // The fake dial returns without yielding, so the retry is sleeping by
+        // the time this current-thread test receives the first attempt.
+        assert_eq!(
+            timeout(Duration::from_secs(1), attempt_rx.recv())
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        target_tx.send_replace(Some(new));
+        assert_eq!(
+            timeout(Duration::from_secs(1), attempt_rx.recv())
+                .await
+                .expect("the new target waited for the old backoff"),
+            Some(new)
+        );
+        target_tx.send_replace(None);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            attempt_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+
+    #[tokio::test]
+    async fn unchanged_target_preserves_the_connection_result() {
+        for result in [Ok("connected"), Err("handshake failed")] {
+            let addr = address(2301);
+            let (target_tx, mut target_rx) = tokio::sync::watch::channel(Some(addr));
+            let (complete, connection) = oneshot::channel();
+            let attempt = connect_or_target_change(
+                async {
+                    connection
+                        .await
+                        .expect("connection result sender was dropped")
+                },
+                &mut target_rx,
+                addr,
+            );
+            tokio::pin!(attempt);
+
+            target_tx.send_replace(Some(addr));
+            tokio::select! {
+                biased;
+                _ = &mut attempt => panic!("an unchanged address canceled the dial"),
+                _ = std::future::ready(()) => {}
+            }
+
+            complete.send(result).unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(1), attempt).await.unwrap(),
+                result.map(Some)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn address_change_or_removal_cancels_pending_connection_establishment() {
         for updated_target in [Some(address(4002)), None] {
             let original_target = address(4001);
